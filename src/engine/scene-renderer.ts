@@ -35,6 +35,7 @@ import {
   buildInstanceMat4,
   buildNormalMat4,
   evaluateKeyframedTour,
+  type SceneOverlayHooks,
   type VirtualMeshAssetSpec,
   type VirtualMeshSceneDefinition,
 } from './scene-types.ts';
@@ -45,9 +46,9 @@ fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
 }
 `;
 
-const INST_UNIFORM_BYTES = 960; // 240 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack, visInstMaxWgX, curView, curProj)
-const INST_UNIFORM_STRIDE = 1024; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
-const LIGHT_UNIFORM_BYTES = 256; // 64 floats exact (includes themeParams!)
+const INST_UNIFORM_BYTES = 1088; // 272 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack u16[128], visInstMaxWgX u16[128], curView, curProj)
+const INST_UNIFORM_STRIDE = 1280; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
+const LIGHT_UNIFORM_BYTES = 304; // 76 floats exact (includes sceneParams + extraParams0..2!)
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
 const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
@@ -74,17 +75,22 @@ interface SceneAssetGroup {
   mainUniformOffset: number;
   mainUniformF32: Float32Array;
   mainUniformU32: Uint32Array;
-  mainVisInstU8: Uint8Array;
+  mainVisInstU16: Uint16Array;
   mainVisWgU16: Uint16Array;
+  mainUseCompact: boolean;
   // Shadow map culling & rendering buffers (views into coalesced allInstUniformBuf!)
   shadowUniformOffset: number;
   shadowUniformF32: Float32Array;
   shadowUniformU32: Uint32Array;
-  shadowVisInstU8: Uint8Array;
+  shadowVisInstU16: Uint16Array;
   shadowVisWgU16: Uint16Array;
   shadowVisibleBuf: GPUBuffer;
   shadowInstMvpBuf: GPUBuffer;
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
+  instanceCpuData: Float32Array<ArrayBuffer>;
+  localCenter: [number, number, number];
+  localRad: number;
+  localParentRad: number;
   instanceWorldSpheres: Float32Array;
   instanceParentRadii: Float32Array;
   instanceMaxScales: Float32Array;
@@ -324,9 +330,27 @@ export class VirtualMeshSceneRenderer {
   tourActive = false;
   tourTimeSec = 0;
   activeBookmarkId = '';
+  /** Configurable camera-cut distance threshold in meters before Hi-Z resets (default 6.0m). */
+  cameraCutDistance = 6.0;
+  /** Configurable camera-cut forward-dot threshold before Hi-Z resets (default 0.85). */
+  cameraCutDot = 0.85;
+  /** Optional override for shadow refresh move threshold in meters (<= 0 uses engine default). */
+  shadowUpdateMoveThreshold = -1;
+  /** Optional override for minimum frames between shadow refreshes while moving (< 0 uses engine default). */
+  shadowUpdateMinFrameGap = -1;
+  /** Optional render hooks for host-application rigid meshes (shadow-casting + HDR) and additive glow passes. */
+  overlayHooks: SceneOverlayHooks | null = null;
+  /** Optional post-process exposure and bloom overrides. */
+  postExposure = 0.94;
+  postBloomIntensity = 0.16;
 
   private sharedArena: SharedGpuPageArena | null = null;
   private groups: SceneAssetGroup[] = [];
+  private groupByAssetId = new Map<string, SceneAssetGroup>();
+  private dynamicParams0: [number, number, number, number] = [0, 0, 0, 0];
+  private dynamicParams1: [number, number, number, number] = [0, 0, 0, 0];
+  private dynamicParams2: [number, number, number] = [0, 0, 0];
+  private movingInstanceShadowDirty = false;
   private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
   private allInstUniformArr: ArrayBuffer | null = null;
@@ -1171,7 +1195,8 @@ export class VirtualMeshSceneRenderer {
     type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex };
     const metaPromise: Promise<LoadedMetaEntry[]> = fetchStaticWorldMetas(
       this.scene.id,
-      activeSpecs.map((s) => s.id)
+      activeSpecs.map((s) => s.id),
+      this.scene.metaBundleIds
     ).then((staticMap) => {
       const out: LoadedMetaEntry[] = [];
       for (const spec of activeSpecs) {
@@ -1182,7 +1207,7 @@ export class VirtualMeshSceneRenderer {
     });
 
     const texPromise = (async () => {
-      const wtexMap = await fetchStaticWorldTextures(this.scene.id);
+      const wtexMap = await fetchStaticWorldTextures(this.scene.id, this.scene.metaBundleIds);
       if (this.destroyed) return;
       const urls = Array.from(uniqueUrls);
       const uploaded: GPUTexture[] = [];
@@ -1561,12 +1586,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const shadowUniformOffset = (numGroups + groupIndex) * INST_UNIFORM_STRIDE;
         const mainUniformF32 = new Float32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
         const mainUniformU32 = new Uint32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
-        const mainVisInstU8 = new Uint8Array(allInstUniformArr, mainUniformOffset + 448, 128);
-        const mainVisWgU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 576, 128);
+        const mainVisInstU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 448, 128);
+        const mainVisWgU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 704, 128);
         const shadowUniformF32 = new Float32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
         const shadowUniformU32 = new Uint32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
-        const shadowVisInstU8 = new Uint8Array(allInstUniformArr, shadowUniformOffset + 448, 128);
-        const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 576, 128);
+        const shadowVisInstU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 448, 128);
+        const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 704, 128);
 
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
@@ -1611,15 +1636,20 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           mainUniformOffset,
           mainUniformF32,
           mainUniformU32,
-          mainVisInstU8,
+          mainVisInstU16,
           mainVisWgU16,
+          mainUseCompact: false,
           shadowUniformOffset,
           shadowUniformF32,
           shadowUniformU32,
-          shadowVisInstU8,
+          shadowVisInstU16,
           shadowVisWgU16,
           shadowVisibleBuf,
           shadowInstMvpBuf,
+          instanceCpuData: instF32,
+          localCenter: [lcx, lcy, lcz],
+          localRad: lRad,
+          localParentRad,
           instanceWorldSpheres,
           instanceParentRadii,
           instanceMaxScales,
@@ -1648,6 +1678,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (this.destroyed) return;
     this.groups = loadedGroups;
+    this.groupByAssetId.clear();
+    for (const g of loadedGroups) {
+      this.groupByAssetId.set(g.spec.id, g);
+    }
     this.rebuildGlobalVisBindGroups();
     this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
     this.feedbackRing = new CoalescedFeedbackRing(
@@ -2264,6 +2298,125 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.notifyCameraChanged(true);
   }
 
+  setDynamicParams(
+    p0?: [number, number, number, number],
+    p1?: [number, number, number, number],
+    p2?: [number, number, number]
+  ): void {
+    if (p0) {
+      this.dynamicParams0[0] = p0[0];
+      this.dynamicParams0[1] = p0[1];
+      this.dynamicParams0[2] = p0[2];
+      this.dynamicParams0[3] = p0[3];
+    }
+    if (p1) {
+      this.dynamicParams1[0] = p1[0];
+      this.dynamicParams1[1] = p1[1];
+      this.dynamicParams1[2] = p1[2];
+      this.dynamicParams1[3] = p1[3];
+    }
+    if (p2) {
+      this.dynamicParams2[0] = p2[0];
+      this.dynamicParams2[1] = p2[1];
+      this.dynamicParams2[2] = p2[2];
+    }
+  }
+
+  getInstanceCount(assetId: string): number {
+    return this.groupByAssetId.get(assetId)?.instanceCount ?? 0;
+  }
+
+  /**
+   * Update a single virtualized mesh placement's TRS transform at runtime (160-byte GPU upload).
+   * Automatically updates culling spheres, disables stale previous-frame Hi-Z on this moving instance,
+   * and triggers shadow refresh.
+   */
+  updateInstanceTransform(
+    assetId: string,
+    instanceIndex: number,
+    pos: [number, number, number],
+    rot: [number, number, number],
+    scale: [number, number, number]
+  ): boolean {
+    const g = this.groupByAssetId.get(assetId);
+    if (!g || instanceIndex < 0 || instanceIndex >= g.instanceCount) return false;
+    const m = buildInstanceMat4(pos, rot, scale);
+    const nm = buildNormalMat4(rot, scale);
+    const absSx = Math.abs(scale[0]);
+    const absSy = Math.abs(scale[1]);
+    const absSz = Math.abs(scale[2]);
+    const maxScale = Math.max(absSx, absSy, absSz);
+    const minScale = Math.min(absSx, absSy, absSz);
+    const isUniformScale = maxScale > 1e-6 && maxScale - minScale <= maxScale * 1e-4 ? 1.0 : 0.0;
+    const [lcx, lcy, lcz] = g.localCenter;
+    const wcx = m[0] * lcx + m[4] * lcy + m[8] * lcz + m[12];
+    const wcy = m[1] * lcx + m[5] * lcy + m[9] * lcz + m[13];
+    const wcz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
+    const wRad = g.localRad * maxScale * 1.04;
+
+    const off = instanceIndex * 40;
+    const cpu = g.instanceCpuData;
+    cpu.set(m, off);
+    cpu.set(nm, off + 16);
+    cpu[off + 32] = maxScale;
+    // Preserve cpu[off + 33] (tintVar)
+    cpu[off + 34] = isUniformScale;
+    cpu[off + 35] = 1.0; // dynamic flag: bypass stale prev-frame Hi-Z occlusion
+    cpu[off + 36] = wcx;
+    cpu[off + 37] = wcy;
+    cpu[off + 38] = wcz;
+    cpu[off + 39] = wRad;
+
+    const sOff = instanceIndex * 4;
+    g.instanceWorldSpheres[sOff + 0] = wcx;
+    g.instanceWorldSpheres[sOff + 1] = wcy;
+    g.instanceWorldSpheres[sOff + 2] = wcz;
+    g.instanceWorldSpheres[sOff + 3] = wRad;
+    g.instanceMaxScales[instanceIndex] = maxScale;
+    g.instanceParentRadii[instanceIndex] = g.localParentRad * maxScale * 1.01;
+
+    this.device.queue.writeBuffer(g.instancesBuf, off * 4, cpu, off, 40);
+    this.stationaryCullSettled = 0;
+    this.movingInstanceShadowDirty = true;
+    return true;
+  }
+
+  setDirectLookAtCamera(
+    camera: OrbitCamera,
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3 = [0, 1, 0],
+    fovYDeg = 48
+  ): void {
+    this.tourActive = false;
+    const prevEye = camera.eyePos;
+    const prevTgt = camera.target;
+    const eyeDelta = Math.hypot(eye[0] - prevEye[0], eye[1] - prevEye[1], eye[2] - prevEye[2]);
+    let pfx = prevTgt[0] - prevEye[0];
+    let pfy = prevTgt[1] - prevEye[1];
+    let pfz = prevTgt[2] - prevEye[2];
+    const pfLen = Math.hypot(pfx, pfy, pfz) || 1;
+    pfx /= pfLen; pfy /= pfLen; pfz /= pfLen;
+
+    const dx = eye[0] - target[0];
+    const dy = eye[1] - target[1];
+    const dz = eye[2] - target[2];
+    const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const nfx = -dx / dist;
+    const nfy = -dy / dist;
+    const nfz = -dz / dist;
+    const dirDot = pfx * nfx + pfy * nfy + pfz * nfz;
+    const isCameraCut =
+      !this.prevHizValid || eyeDelta > this.cameraCutDistance || dirDot < this.cameraCutDot;
+
+    camera.setDirectLookAt(eye, target, up, fovYDeg);
+    this.freeFlyVel = [0, 0, 0];
+    if (isCameraCut) {
+      this.prevHizValid = false;
+    }
+    this.notifyCameraChanged(isCameraCut);
+  }
+
   setDirectCamera(camera: OrbitCamera, eye: Vec3, target: Vec3, fovYDeg = 48): void {
     this.tourActive = false;
     // Only invalidate previous-frame Hi-Z on genuine camera cuts/teleports; preserve Hi-Z across smooth flight!
@@ -2284,7 +2437,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const nfy = -dy / dist;
     const nfz = -dz / dist;
     const dirDot = pfx * nfx + pfy * nfy + pfz * nfz;
-    const isCameraCut = !this.prevHizValid || eyeDelta > 6.0 || dirDot < 0.85;
+    const isCameraCut =
+      !this.prevHizValid || eyeDelta > this.cameraCutDistance || dirDot < this.cameraCutDot;
 
     const el = Math.asin(Math.max(-0.98, Math.min(0.98, dy / dist)));
     const az = Math.atan2(dx, dz);
@@ -2449,7 +2603,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   ): { visCount: number; maxWgX: number } {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
-    const visU8 = isShadow ? g.shadowVisInstU8 : g.mainVisInstU8;
+    const visU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
     const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
 
     f.set(viewProj, 0);
@@ -2510,13 +2664,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[107] = !isShadow && useHiZ ? 1 : 0;
 
     // Compact CPU visible-instance list + exact conservative per-instance LOD prefix cutoff (wgX)!
-    // Skips off-screen instances AND mathematically unreachable fine-LOD workgroups (zero false culls!).
+    // Supports up to 4096 instances per asset on the fast path whenever <= 128 are simultaneously in the frustum!
     const doFrust = (flags & 1) !== 0;
     const fullWgX = g.totalClusterWgX;
     const effectiveFullWgX = shadowStopLod > 0 ? Math.min(fullWgX, g.maxWgForLod[shadowStopLod]) : fullWgX;
-    const useCompact = g.instanceCount <= 128 && fullWgX <= 0x7fff ? 1 : 0;
+    const canTryCompact = g.instanceCount <= 4096 && fullWgX <= 0x7fff;
     const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
-    const canPackBypassBit = useCompact === 1;
+    const canPackBypassBit = canTryCompact;
     const cutWg = g.lodCutoffsWgX;
     const cutErr = g.lodCutoffsMaxErr;
     const cutMinLod = g.lodCutoffsMinLodBefore;
@@ -2561,21 +2715,25 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       return activeHasBypass && canPackBypassBit ? effectiveFullWgX | 0x8000 : effectiveFullWgX;
     };
 
+    let useCompact = 0;
     let visCount = 0;
     let maxWgX = 0;
-    if (useCompact === 0) {
+    if (!canTryCompact || (!doFrust && g.instanceCount > 128)) {
+      useCompact = 0;
       visCount = g.instanceCount;
       maxWgX = effectiveFullWgX;
     } else if (!doFrust) {
+      useCompact = 1;
       visCount = g.instanceCount;
       for (let i = 0; i < visCount; i++) {
-        visU8[i] = i;
+        visU16[i] = i;
         const packed = computeInstWgXPacked(i);
         visWgU16[i] = packed;
         const w = packed & 0x7fff;
         if (w > maxWgX) maxWgX = w;
       }
     } else {
+      useCompact = 1;
       const nInst = g.instanceCount;
       for (let i = 0; i < nInst; i++) {
         const o = i * 4;
@@ -2588,7 +2746,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           frustumPlanes[16] * cx + frustumPlanes[17] * cy + frustumPlanes[18] * cz + frustumPlanes[19] >= rPad &&
           frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
         ) {
-          visU8[visCount] = i;
+          if (visCount >= 128) {
+            // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
+            useCompact = 0;
+            visCount = nInst;
+            maxWgX = effectiveFullWgX;
+            break;
+          }
+          visU16[visCount] = i;
           const packed = computeInstWgXPacked(i);
           visWgU16[visCount] = packed;
           const w = packed & 0x7fff;
@@ -2603,31 +2768,34 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const dists = this.instSortDist;
       const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
       for (let k = 0; k < visCount; k++) {
-        const o = visU8[k] * 4;
+        const o = visU16[k] * 4;
         dists[k] = Math.hypot(sp[o] - reX, sp[o + 1] - reY, sp[o + 2] - reZ) - sp[o + 3];
       }
       for (let k = 1; k < visCount; k++) {
         const dKey = dists[k];
-        const iKey = visU8[k];
+        const iKey = visU16[k];
         const wKey = visWgU16[k];
         let j = k - 1;
         while (j >= 0 && dists[j] > dKey) {
           dists[j + 1] = dists[j];
-          visU8[j + 1] = visU8[j];
+          visU16[j + 1] = visU16[j];
           visWgU16[j + 1] = visWgU16[j];
           j--;
         }
         dists[j + 1] = dKey;
-        visU8[j + 1] = iKey;
+        visU16[j + 1] = iKey;
         visWgU16[j + 1] = wKey;
       }
+    }
+    if (!isShadow) {
+      g.mainUseCompact = useCompact === 1;
     }
     u32[108] = visCount;
     u32[109] = useCompact;
     u32[110] = effectiveFullWgX;
     u32[111] = isShadow ? 0 : g.globalInstOffset;
-    f.set(curViewMat, 208);
-    f.set(curProjMat, 224);
+    f.set(curViewMat, 240);
+    f.set(curProjMat, 256);
     return { visCount, maxWgX };
   }
 
@@ -2779,13 +2947,22 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.lastInstallFrame = this.frameIndex;
     }
     const shadowFrameAge = this.frameIndex - this.lastShadowFrame;
+    const moveThresh =
+      this.shadowUpdateMoveThreshold > 0
+        ? this.shadowUpdateMoveThreshold
+        : moved
+          ? Math.max(4.5, shadowHalfExt * 0.12)
+          : 2.5;
+    const minMovingGap = this.shadowUpdateMinFrameGap >= 0 ? this.shadowUpdateMinFrameGap : 6;
+    const hasOverlayShadowCasters = Boolean(this.overlayHooks?.renderShadowPass);
     const shouldUpdateShadow =
       this.shadowDirty ||
       this.frameIndex <= 2 ||
-      (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= 6)) ||
-      ((shadowMovedDist >= (moved ? Math.max(4.5, shadowHalfExt * 0.12) : 2.5) ||
-        Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
-        shadowFrameAge >= (moved ? 6 : 1));
+      (this.movingInstanceShadowDirty && shadowFrameAge >= 2) ||
+      (hasOverlayShadowCasters && shadowFrameAge >= Math.max(1, minMovingGap)) ||
+      (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= minMovingGap)) ||
+      ((shadowMovedDist >= moveThresh || Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
+        shadowFrameAge >= (moved ? minMovingGap : 1));
 
     let activeShadowVP: Float32Array = this.lastShadowVP;
     let shadowEye: Vec3 = [0, 100, 0];
@@ -2797,6 +2974,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.lastShadowHalfExt = shadowHalfExt;
       this.lastShadowFrame = this.frameIndex;
       this.shadowDirty = false;
+      this.movingInstanceShadowDirty = false;
       this.shadowPendingInstallRefresh = false;
       activeShadowVP = this.lastShadowVP;
       extractFrustumPlanesWebGPU(this.shadowPlanes, activeShadowVP);
@@ -2852,6 +3030,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     lf[61] = this.scene.floorY;
     lf[62] = sp ? sp[2] : 1.0;
     lf[63] = sp ? sp[3] : 1.0;
+    lf[64] = this.dynamicParams0[0];
+    lf[65] = this.dynamicParams0[1];
+    lf[66] = this.dynamicParams0[2];
+    lf[67] = this.dynamicParams0[3];
+    lf[68] = this.dynamicParams1[0];
+    lf[69] = this.dynamicParams1[1];
+    lf[70] = this.dynamicParams1[2];
+    lf[71] = this.dynamicParams1[3];
+    lf[72] = this.scene.floorExtent ?? 420.0;
+    lf[73] = this.dynamicParams2[0];
+    lf[74] = this.dynamicParams2[1];
+    lf[75] = this.dynamicParams2[2];
     this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
 
     // Coalesced single-IPC writeBuffer for all 3 GTAO passes (raw, blurH, blurV)!
@@ -3018,11 +3208,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           continue;
         }
         const sp = g.instanceWorldSpheres;
-        const useCompact = g.instanceCount <= 128;
         let minD = 1e9;
-        if (useCompact) {
-          // visInstU8 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
-          const o = g.mainVisInstU8[0] * 4;
+        if (g.mainUseCompact) {
+          // visInstU16 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
+          const o = g.mainVisInstU16[0] * 4;
           minD = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
         } else {
           for (let i = 0; i < sp.length; i += 4) {
@@ -3137,6 +3326,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (let bi = 0; bi < buckets.length; bi++) {
           shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + buckets[bi]);
         }
+      }
+      if (this.overlayHooks?.renderShadowPass) {
+        this.overlayHooks.renderShadowPass({
+          device: this.device,
+          pass: shadowPass,
+          shadowViewProj: activeShadowVP,
+          sunDir,
+          timeSec,
+        });
       }
       shadowPass.end();
     }
@@ -3412,6 +3610,26 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     mainPass.end();
 
     // =========================================================================
+    // PASS 5B: OPTIONAL HOST-APP RIGID PBR + ADDITIVE HDR GLOW OVERLAYS
+    // =========================================================================
+    if (this.overlayHooks?.renderHdrPass) {
+      this.overlayHooks.renderHdrPass({
+        device: this.device,
+        encoder,
+        hdrView,
+        depthView: targets.depthView,
+        shadowMapView: this.shadowMapView,
+        shadowCmpSampler: this.shadowCmpSampler,
+        camera,
+        shadowViewProj: activeShadowVP,
+        sunDir,
+        width,
+        height,
+        timeSec,
+      });
+    }
+
+    // =========================================================================
     // PASS 6: SHADOW-MAPPED 3D VOLUMETRIC SUNBEAMS (HALF-RES; UPSAMPLE FOLDED INTO POST!)
     // =========================================================================
     if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
@@ -3450,8 +3668,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       encoder,
       canvasView,
       settings.visMode,
-      0.94, // Crisp high-contrast cinema exposure (rich shadows + luminous sunlit focal point!)
-      0.16, // Clean subtle golden skylight & portal bloom halo without washing out highlights!
+      this.postExposure,
+      this.postBloomIntensity,
       recordTs ? querySet : null,
       12,
       13,

@@ -1,4 +1,43 @@
-import type { Mat4, Vec3 } from './math.ts';
+import type { Mat4, OrbitCamera, Vec3 } from './math.ts';
+
+/**
+ * Context passed to optional host-application shadow-caster callbacks during the directional shadow pass.
+ */
+export interface SceneShadowOverlayContext {
+  device: GPUDevice;
+  pass: GPURenderPassEncoder;
+  shadowViewProj: Mat4;
+  sunDir: Vec3;
+  timeSec: number;
+}
+
+/**
+ * Context passed to optional host-application HDR overlay callbacks after scene VisBuffer/floor/sky
+ * and BEFORE volumetric scattering, HDR bloom extraction, and ACES filmic tone mapping.
+ */
+export interface SceneHdrOverlayContext {
+  device: GPUDevice;
+  encoder: GPUCommandEncoder;
+  hdrView: GPUTextureView;
+  depthView: GPUTextureView;
+  shadowMapView: GPUTextureView;
+  shadowCmpSampler: GPUSampler;
+  camera: OrbitCamera;
+  shadowViewProj: Mat4;
+  sunDir: Vec3;
+  width: number;
+  height: number;
+  timeSec: number;
+}
+
+/**
+ * Optional host-application render hooks for drawing rigid dynamic meshes (shadow-casting & depth-tested)
+ * and additive HDR glow overlays seamlessly integrated with the virtualized geometry pipeline.
+ */
+export interface SceneOverlayHooks {
+  renderShadowPass?: (ctx: SceneShadowOverlayContext) => void;
+  renderHdrPass?: (ctx: SceneHdrOverlayContext) => void;
+}
 
 /**
  * Specification for a single virtualized mesh asset within a multi-asset scene.
@@ -102,6 +141,14 @@ export interface VirtualMeshSceneDefinition {
   shaderHooks?: VirtualMeshShaderHooks;
   /** Optional 4 generic floats forwarded in `clight.sceneParams` for custom shader hooks. */
   sceneParams?: [number, number, number, number];
+  /** Optional near clip plane distance in meters (defaults to 0.25). */
+  cameraNear?: number;
+  /** Optional far clip plane distance in meters (defaults to 950.0). */
+  cameraFar?: number;
+  /** Optional half-extent in meters for the camera-centered ground/water floor plane (defaults to 420.0). */
+  floorExtent?: number;
+  /** Optional list of packed static world bundle IDs to load metadata and textures from. */
+  metaBundleIds?: string[];
   assets: VirtualMeshAssetSpec[];
   instances: VirtualMeshInstanceSpec[];
   bookmarks: SceneCameraBookmark[];

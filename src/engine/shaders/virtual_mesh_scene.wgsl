@@ -27,7 +27,7 @@ struct SceneInstUniforms {
   prevProj: mat4x4<f32>,                 // previous-frame proj matrix for GPU Hi-Z occlusion culling
   hizInfo: vec4<u32>,                    // x = hizW0, y = hizH0, z = maxMip, w = useHiZ (1 or 0)
   visInstMeta: vec4<u32>,                // x = visInstCount, y = useCompactList (1 or 0), z = fullWgX, w = globalInstOffset
-  visInstPack: array<vec4<u32>, 8>,      // 128 compact visible instance IDs packed 4x u8 per u32
+  visInstPack: array<vec4<u32>, 16>,     // 128 compact visible instance IDs packed 2x u16 per u32 (supports up to 4096 instances/asset)
   visInstMaxWgX: array<vec4<u32>, 16>,   // 128 exact conservative per-instance LOD cutoff wgX packed 2x u16 per u32
   curView: mat4x4<f32>,                  // current-frame view matrix for Phase-2 / warmup Hi-Z occlusion culling
   curProj: mat4x4<f32>,                  // current-frame proj matrix for Phase-2 / warmup Hi-Z occlusion culling
@@ -41,6 +41,9 @@ struct SceneLightUniforms {
   sunDirAndShadow: vec4<f32>,  // xyz = sunDir, w = invShadowSize
   viewportAndVis: vec4<f32>,   // x = width, y = height, z = visMode, w = hdrOutput
   sceneParams: vec4<f32>,      // x = proceduralFloor (1 or 0), y = floorY, z = user0, w = user1
+  extraParams0: vec4<f32>,     // dynamic application shader params 0..3
+  extraParams1: vec4<f32>,     // dynamic application shader params 4..7
+  extraParams2: vec4<f32>,     // x = floorExtent, yzw = dynamic application shader params 8..10
 };
 
 struct ClusterMeta {
@@ -381,10 +384,10 @@ fn isOccludedByHiZ(sphereIn: vec4<f32>) -> bool {
 
 fn getVisibleInstIdx(slot: u32) -> u32 {
   if (u.visInstMeta.y == 0u) { return slot; }
-  let vecIdx = slot >> 4u;
-  let compIdx = (slot >> 2u) & 3u;
-  let byteShift = (slot & 3u) * 8u;
-  return (u.visInstPack[vecIdx][compIdx] >> byteShift) & 0xFFu;
+  let vecIdx = slot >> 3u;
+  let compIdx = (slot >> 1u) & 3u;
+  let halfShift = (slot & 1u) * 16u;
+  return (u.visInstPack[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
 }
 
 fn getVisibleInstMaxWgX(slot: u32) -> u32 {
@@ -460,7 +463,8 @@ fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   let runPhase2 = (u.matExtra.y <= 0.5) && ((u.params0.z & 512u) != 0u);
   for (var s = lid.x; s < visCount; s = s + 64u) {
     let idx = getVisibleInstIdx(s);
-    let occlPrev = doInstHiZ && isOccludedByHiZ(instances[idx].worldSphere);
+    let isDynamic = instances[idx].instInfo.w > 0.5;
+    let occlPrev = doInstHiZ && !isDynamic && isOccludedByHiZ(instances[idx].worldSphere);
     if (!occlPrev && s < 128u) {
       atomicOr(&smInstHizMask[s >> 5u], 1u << (s & 31u));
     }
@@ -795,7 +799,7 @@ fn cull_scene(
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].backfaceCulled, 1u); }
     return;
   }
-  if (!isShadow && (flags & 16u) != 0u && isOccludedByHiZ(wCullSphere)) {
+  if (!isShadow && (flags & 16u) != 0u && (instances[instIdx].instInfo.w <= 0.5) && isOccludedByHiZ(wCullSphere)) {
     if (recordStats && (flags & 512u) == 0u) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
     return;
   }
@@ -1042,7 +1046,7 @@ fn cull_scene_phase2(
   // Exact Phase-2 complementarity:
   //   - If instance was active in Phase 1, skip clusters that ALREADY passed prev-HiZ in Phase 1 (zero duplicates!)
   //   - Re-test against CURRENT-FRAME Hi-Z (cHizTexCur): if still occluded, drop; otherwise rescue!
-  if (inP1 && !isOccludedByHiZ(wCullSphere)) {
+  if (inP1 && ((instances[instIdx].instInfo.w > 0.5) || !isOccludedByHiZ(wCullSphere))) {
     return;
   }
   let recordStats = isReady && ((flags & 128u) != 0u);
@@ -1924,15 +1928,17 @@ struct FloorOut {
 
 @vertex
 fn vs_scene_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
+  let ext = max(clight.extraParams2.x, 420.0);
+  let camSnap = floor(clight.camPosAndTime.xz / 64.0) * 64.0;
   let corners = array<vec2<f32>, 6>(
-    vec2<f32>(-420.0, -420.0),
-    vec2<f32>(-420.0,  260.0),
-    vec2<f32>( 420.0,  260.0),
-    vec2<f32>(-420.0, -420.0),
-    vec2<f32>( 420.0,  260.0),
-    vec2<f32>( 420.0, -420.0)
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(-1.0,  1.0),
+    vec2<f32>( 1.0,  1.0),
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>( 1.0,  1.0),
+    vec2<f32>( 1.0, -1.0)
   );
-  let p = corners[vid];
+  let p = camSnap + corners[vid] * ext;
   let wp = vec3<f32>(p.x, clight.sceneParams.y, p.y);
   var out: FloorOut;
   out.clipPos = clight.viewProj * vec4<f32>(wp, 1.0);

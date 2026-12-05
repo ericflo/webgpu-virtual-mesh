@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "exports": {
+    ".": "./src/engine/index.ts",
+    "./engine": "./src/engine/index.ts"
+  },
   "description": "End-to-end virtualized micro-LOD geometry system for WebGPU",
   "license": "Apache-2.0",
   "scripts": {

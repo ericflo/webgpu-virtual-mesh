@@ -4,7 +4,7 @@ import renderMeshWgsl from './shaders/render_mesh.wgsl?raw';
 
 import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
 import { GpuPagePool } from './gpu-pool.ts';
-import { OrbitCamera, type CameraPose } from './math.ts';
+import { OrbitCamera, type CameraPose, type Vec3 } from './math.ts';
 import {
   StreamingManager,
   type NetworkSimulationConfig,
@@ -12,7 +12,7 @@ import {
 } from './streaming-manager.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 import { VirtualMeshSceneRenderer, type FreeFlyInputs } from './scene-renderer.ts';
-import type { VirtualMeshSceneDefinition } from './scene-types.ts';
+import type { SceneOverlayHooks, VirtualMeshSceneDefinition } from './scene-types.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
 import { HdrPostProcessor } from './postprocess.ts';
 import { fetchStaticAssetMeta, planVgsRangesForAsset } from './static-range-source.ts';
@@ -769,15 +769,60 @@ export class VirtualMeshRenderer {
     this.sceneFactories.set(id, factory);
   }
 
+  getDevice(): GPUDevice {
+    return this.device;
+  }
+
+  getSceneRenderer(): VirtualMeshSceneRenderer | null {
+    return this.sceneRenderer;
+  }
+
+  setSceneOverlayHooks(hooks: SceneOverlayHooks | null): void {
+    if (this.sceneRenderer) {
+      this.sceneRenderer.overlayHooks = hooks;
+    }
+  }
+
+  setDirectCameraLookAt(
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3 = [0, 1, 0],
+    fovYDeg = 48
+  ): void {
+    if (this.isSceneMode && this.sceneRenderer) {
+      this.sceneRenderer.setDirectLookAtCamera(this.camera, eye, target, up, fovYDeg);
+    } else {
+      this.camera.setDirectLookAt(eye, target, up, fovYDeg);
+    }
+  }
+
+  updateSceneInstanceTransform(
+    assetId: string,
+    instanceIndex: number,
+    pos: Vec3,
+    rot: Vec3,
+    scale: Vec3
+  ): boolean {
+    return this.sceneRenderer?.updateInstanceTransform(assetId, instanceIndex, pos, rot, scale) ?? false;
+  }
+
+  setSceneDynamicParams(
+    p0?: [number, number, number, number],
+    p1?: [number, number, number, number],
+    p2?: [number, number, number]
+  ): void {
+    this.sceneRenderer?.setDynamicParams(p0, p1, p2);
+  }
+
   async loadScene(scene: VirtualMeshSceneDefinition, initialCamera?: CameraPose): Promise<void> {
     this.unloadAsset();
     this.isSceneMode = true;
     this.sceneRenderer = new VirtualMeshSceneRenderer(this.device, scene);
     await this.sceneRenderer.load(this.settings.memoryBudgetMB);
-    this.camera.near = 0.25;
-    this.camera.far = 950.0;
+    this.camera.near = scene.cameraNear ?? 0.25;
+    this.camera.far = scene.cameraFar ?? 950.0;
     this.camera.minDistance = 0.85;
-    this.camera.maxDistance = 380.0;
+    this.camera.maxDistance = Math.max(380.0, (scene.cameraFar ?? 950.0) * 0.4);
     this.camera.fovYDeg = scene.bookmarks[0]?.fovYDeg ?? 46.0;
     this.camera.clearDirectLookAt();
     if (initialCamera) {
