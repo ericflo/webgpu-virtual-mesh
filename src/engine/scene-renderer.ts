@@ -86,6 +86,12 @@ interface SceneAssetGroup {
   shadowVisWgU16: Uint16Array;
   shadowVisibleBuf: GPUBuffer;
   shadowInstMvpBuf: GPUBuffer;
+  // GPU lookahead prefetch uniform slice (3rd slice in coalesced allInstUniformBuf!)
+  lookaheadUniformOffset: number;
+  lookaheadUniformF32: Float32Array;
+  lookaheadUniformU32: Uint32Array;
+  lookaheadVisInstU16: Uint16Array;
+  lookaheadVisWgU16: Uint16Array;
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceCpuData: Float32Array<ArrayBuffer>;
   localCenter: [number, number, number];
@@ -112,6 +118,7 @@ interface SceneAssetGroup {
   shadowResetBG: GPUBindGroup;
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
+  lookaheadComputeBG: GPUBindGroup;
   shadowDepthBG: GPUBindGroup;
   mainRenderBG: GPUBindGroup;
   shadowRenderBG: GPUBindGroup;
@@ -356,8 +363,6 @@ export class VirtualMeshSceneRenderer {
   private lookaheadErrScale = 1.5;
   private lookaheadPrioScale = 0.25;
   private lookaheadDirty = false;
-  private lastProjScale = 900.0;
-  private lastErrorThresholdPx = 1.2;
   private movingInstanceShadowDirty = false;
   private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
@@ -431,6 +436,7 @@ export class VirtualMeshSceneRenderer {
   private cullPipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
+  private cullLookaheadRequestsPipeline!: GPUComputePipeline;
   private prepareTriCullPipeline!: GPUComputePipeline;
   private prepareTriCullP2Pipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
@@ -464,6 +470,8 @@ export class VirtualMeshSceneRenderer {
   private mainMaxWgXScratch = new Uint32Array(32);
   private shadVisCountsScratch = new Uint32Array(32);
   private shadMaxWgXScratch = new Uint32Array(32);
+  private lookVisCountsScratch = new Uint32Array(32);
+  private lookMaxWgXScratch = new Uint32Array(32);
   private groupInFrustumScratch = new Uint8Array(32);
   private lastShadowVP = new Float32Array(16);
   private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
@@ -929,6 +937,11 @@ export class VirtualMeshSceneRenderer {
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_warmup_requests' },
     });
+    this.cullLookaheadRequestsPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-lookahead-requests',
+      layout: computeLayout,
+      compute: { module: sceneMod, entryPoint: 'cull_lookahead_requests' },
+    });
     const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
     const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
     this.prepareTriCullPipeline = device.createComputePipeline({
@@ -1333,7 +1346,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.sharedArena = arena;
 
     const numGroups = validMetas.length;
-    const allUniformBytes = Math.max(INST_UNIFORM_STRIDE * 2, numGroups * 2 * INST_UNIFORM_STRIDE);
+    const allUniformBytes = Math.max(INST_UNIFORM_STRIDE * 3, numGroups * 3 * INST_UNIFORM_STRIDE);
     const allInstUniformArr = new ArrayBuffer(allUniformBytes);
     const allInstUniformBuf = this.device.createBuffer({
       label: 'vgm-scene-all-inst-uniforms',
@@ -1592,6 +1605,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const maxVisible = Math.min(200000, Math.max(1024, (neededBucketMax + 15) & ~15));
         const mainUniformOffset = groupIndex * INST_UNIFORM_STRIDE;
         const shadowUniformOffset = (numGroups + groupIndex) * INST_UNIFORM_STRIDE;
+        const lookaheadUniformOffset = (numGroups * 2 + groupIndex) * INST_UNIFORM_STRIDE;
         const mainUniformF32 = new Float32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
         const mainUniformU32 = new Uint32Array(allInstUniformArr, mainUniformOffset, INST_UNIFORM_BYTES / 4);
         const mainVisInstU16 = new Uint16Array(allInstUniformArr, mainUniformOffset + 448, 128);
@@ -1600,6 +1614,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const shadowUniformU32 = new Uint32Array(allInstUniformArr, shadowUniformOffset, INST_UNIFORM_BYTES / 4);
         const shadowVisInstU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 448, 128);
         const shadowVisWgU16 = new Uint16Array(allInstUniformArr, shadowUniformOffset + 704, 128);
+        const lookaheadUniformF32 = new Float32Array(allInstUniformArr, lookaheadUniformOffset, INST_UNIFORM_BYTES / 4);
+        const lookaheadUniformU32 = new Uint32Array(allInstUniformArr, lookaheadUniformOffset, INST_UNIFORM_BYTES / 4);
+        const lookaheadVisInstU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 448, 128);
+        const lookaheadVisWgU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 704, 128);
 
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
@@ -1654,6 +1672,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           shadowVisWgU16,
           shadowVisibleBuf,
           shadowInstMvpBuf,
+          lookaheadUniformOffset,
+          lookaheadUniformF32,
+          lookaheadUniformU32,
+          lookaheadVisInstU16,
+          lookaheadVisWgU16,
           instanceCpuData: instF32,
           localCenter: [lcx, lcy, lcz],
           localRad: lRad,
@@ -1676,6 +1699,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           shadowResetBG: null as unknown as GPUBindGroup,
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
+          lookaheadComputeBG: null as unknown as GPUBindGroup,
           shadowDepthBG: null as unknown as GPUBindGroup,
           mainRenderBG: null as unknown as GPUBindGroup,
           shadowRenderBG: null as unknown as GPUBindGroup,
@@ -1782,6 +1806,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const uBuf = this.allInstUniformBuf!;
     const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
     const shadURes = { buffer: uBuf, offset: g.shadowUniformOffset, size: INST_UNIFORM_BYTES };
+    const lookURes = { buffer: uBuf, offset: g.lookaheadUniformOffset, size: INST_UNIFORM_BYTES };
     g.mainResetBG = this.device.createBindGroup({
       label: `vgm-scene-rst-main-${g.spec.id}`,
       layout: this.resetBGL,
@@ -1827,6 +1852,21 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 3, resource: { buffer: g.instancesBuf } },
         { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
+        { binding: 6, resource: { buffer: g.groupReqBuf } },
+        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
+      ],
+    });
+    g.lookaheadComputeBG = this.device.createBindGroup({
+      label: `vgm-scene-cbg-look-${g.spec.id}`,
+      layout: this.computeBGL,
+      entries: [
+        { binding: 0, resource: lookURes },
+        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
         { binding: 7, resource: { buffer: g.pageUseBuf } },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
@@ -2392,9 +2432,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   /**
-   * Optional generic streaming lookahead point: pre-warms geometry pages around a world position
-   * ahead of fast camera motion via pure CPU Group-DAG BFS (0 ms GPU cost, strictly lower priority
-   * than visible on-screen GPU demand). Pass null to disable.
+   * Optional generic GPU-driven streaming lookahead point: dispatches a lightweight compute kernel
+   * (`cull_lookahead_requests`) inside the culling pass on feedback frames to pre-warm geometry pages
+   * around a world position ahead of fast camera motion (bit 31 = 0, strictly lower priority than
+   * visible on-screen GPU demand, zero CPU DAG traversal). Pass null to disable.
    */
   setStreamingLookaheadPos(pos: Vec3 | null, options?: StreamingLookaheadOptions): void {
     if (!pos) {
@@ -2429,63 +2470,119 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 
-  private updateLookaheadDemand(): void {
-    const n = this.groups.length;
-    for (let i = 0; i < n; i++) {
-      this.groups[i].streaming.clearLookaheadDemand();
-    }
-    if (!this.hasLookahead) return;
+  /** Populates compact GPU lookahead uniforms & per-instance LOD-prefix workgroup cutoffs around lookaheadPos. */
+  private fillLookaheadUniforms(
+    g: SceneAssetGroup,
+    lookPos: Vec3,
+    projScale: number,
+    effThreshPx: number,
+    prioScale: number,
+    maxLookaheadPrio: number,
+    maxRadius: number,
+    frameIndex: number,
+    stampLru: boolean
+  ): { visCount: number; maxWgX: number } {
+    const f = g.lookaheadUniformF32;
+    const u32 = g.lookaheadUniformU32;
+    const visU16 = g.lookaheadVisInstU16;
+    const visWgU16 = g.lookaheadVisWgU16;
 
-    const lx = this.lookaheadPos[0];
-    const ly = this.lookaheadPos[1];
-    const lz = this.lookaheadPos[2];
-    const projScale = this.lastProjScale;
-    const baseErr = Math.max(0.25, this.lastErrorThresholdPx);
-    const effThresh = baseErr * this.lookaheadErrScale;
-    const prioScale = this.lookaheadPrioScale;
-    // Strictly below real GPU minimum request priority (~baseErr * 1024) so on-screen demand always wins!
-    const maxLookaheadPrio = Math.max(16, Math.min(768, Math.floor(baseErr * 512)));
-    const maxRadius = this.lookaheadMaxRadius;
+    const lx = lookPos[0], ly = lookPos[1], lz = lookPos[2];
+    const sp = g.instanceWorldSpheres;
+    const pRads = g.instanceParentRadii;
+    const mScales = g.instanceMaxScales;
+    const nInst = g.instanceCount;
+    const fullWgX = g.totalClusterWgX;
+    const cutWg = g.lodCutoffsWgX;
+    const cutErr = g.lodCutoffsMaxErr;
+    const nCuts = cutWg.length;
+    const invThresh = projScale / Math.max(effThreshPx, 1e-4);
 
-    for (let gi = 0; gi < n; gi++) {
-      const g = this.groups[gi];
-      const maxErr = g.meta.maxNonRootGroupError;
-      if (maxErr <= 0) continue;
-      const spheres = g.instanceWorldSpheres;
-      const scales = g.instanceMaxScales;
-      const cpu = g.instanceCpuData;
-      const instCount = g.instanceCount;
-      let budget = 1536;
-      for (let ii = 0; ii < instCount && budget > 0; ii++) {
-        const sOff = ii * 4;
-        const wx = spheres[sOff + 0];
-        const wy = spheres[sOff + 1];
-        const wz = spheres[sOff + 2];
-        const wr = spheres[sOff + 3];
-        const dx = wx - lx;
-        const dy = wy - ly;
-        const dz = wz - lz;
-        const dSq = dx * dx + dy * dy + dz * dz;
-        const sc = scales[ii];
-        const maxLodDist = wr + (maxErr * sc * projScale) / effThresh;
-        const capDist = maxRadius > 0 ? Math.min(maxRadius + wr, maxLodDist) : maxLodDist;
-        if (dSq > capDist * capDist) continue;
-        g.streaming.addLookaheadDemandForInstance(
-          lx,
-          ly,
-          lz,
-          projScale,
-          effThresh,
-          prioScale,
-          maxLookaheadPrio,
-          cpu,
-          ii * 40,
-          sc,
-          Math.min(512, budget)
-        );
-        budget -= 128;
+    const computeLookWgX = (i: number): number => {
+      const o = i * 4;
+      const dist = Math.hypot(sp[o] - lx, sp[o + 1] - ly, sp[o + 2] - lz) - pRads[i];
+      const minDist = dist > 0.08 ? dist : 0.08;
+      const errFactor = (mScales[i] * invThresh) / minDist;
+      for (let k = 0; k < nCuts; k++) {
+        if (cutErr[k] * errFactor <= 0.995) {
+          return cutWg[k] < fullWgX ? cutWg[k] : fullWgX;
+        }
+      }
+      return fullWgX;
+    };
+
+    const canCompact = nInst <= 4096 && fullWgX <= 0x7fff;
+    const dists = this.instSortDist;
+    let visCount = 0;
+    let maxWgX = 0;
+    let useCompact = 1;
+
+    if (!canCompact) {
+      useCompact = 0;
+      visCount = nInst;
+      maxWgX = fullWgX;
+    } else {
+      for (let i = 0; i < nInst; i++) {
+        const o = i * 4;
+        const dCenter = Math.hypot(sp[o] - lx, sp[o + 1] - ly, sp[o + 2] - lz);
+        const surfD = dCenter - sp[o + 3];
+        if (maxRadius > 0 && surfD > maxRadius) continue;
+        const w = computeLookWgX(i);
+        if (w === 0) continue;
+        if (visCount < 128) {
+          // Maintain nearest-first sorted top-128 list with zero allocations!
+          let pos = visCount;
+          while (pos > 0 && dists[pos - 1] > surfD) {
+            dists[pos] = dists[pos - 1];
+            visU16[pos] = visU16[pos - 1];
+            visWgU16[pos] = visWgU16[pos - 1];
+            pos--;
+          }
+          dists[pos] = surfD;
+          visU16[pos] = i;
+          visWgU16[pos] = w;
+          visCount++;
+        } else if (surfD < dists[127]) {
+          let pos = 127;
+          while (pos > 0 && dists[pos - 1] > surfD) {
+            dists[pos] = dists[pos - 1];
+            visU16[pos] = visU16[pos - 1];
+            visWgU16[pos] = visWgU16[pos - 1];
+            pos--;
+          }
+          dists[pos] = surfD;
+          visU16[pos] = i;
+          visWgU16[pos] = w;
+        }
+      }
+      for (let k = 0; k < visCount; k++) {
+        if (visWgU16[k] > maxWgX) maxWgX = visWgU16[k];
       }
     }
+
+    if (visCount === 0 || maxWgX === 0) {
+      return { visCount: 0, maxWgX: 0 };
+    }
+
+    f[40] = lx; f[41] = ly; f[42] = lz; f[43] = projScale;
+    f[44] = lx; f[45] = ly; f[46] = lz; f[47] = effThreshPx;
+    u32[56] = frameIndex;
+    u32[57] = 0;
+    u32[58] = stampLru ? 32 : 0;
+    u32[59] = MAX_GLOBAL_VIS_CLUSTERS;
+    u32[60] = nInst;
+    u32[61] = g.pool.groupBitsWordOffset;
+    u32[62] = g.meta.header.totalClusters;
+    u32[63] = 0;
+    f[68] = prioScale;
+    f[69] = 0.0;
+    f[70] = maxLookaheadPrio;
+    u32[71] = g.groupIndex;
+    u32[108] = visCount;
+    u32[109] = useCompact;
+    u32[110] = fullWgX;
+    u32[111] = g.globalInstOffset;
+    return { visCount, maxWgX };
   }
 
   setDirectLookAtCamera(
@@ -3093,10 +3190,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       shadowProjScale = SHADOW_MAP_SIZE / (2.0 * shadowHalfExt); // exact orthographic shadow texels/meter!
     }
 
-    // Cache current camera projection scale & LOD error threshold for optional CPU lookahead prefetch!
-    this.lastProjScale = (height * 0.5) / Math.tan((camera.fovYDeg * Math.PI) / 360.0);
-    this.lastErrorThresholdPx = settings.errorThresholdPx;
-
     // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
     // skip 150K+ unused debug-counter L2 atomics while feedback frames report 100% exact stats!
     const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
@@ -3197,6 +3290,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       !cameraInMotion &&
       !useFrozen &&
       !shouldUpdateShadow &&
+      !this.lookaheadDirty &&
       totalPagesInstalled === 0 &&
       curEvictions === this.lastCullEvictions &&
       settings.visMode !== 4 &&
@@ -3245,12 +3339,23 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.mainMaxWgXScratch = new Uint32Array(numGroups);
         this.shadVisCountsScratch = new Uint32Array(numGroups);
         this.shadMaxWgXScratch = new Uint32Array(numGroups);
+        this.lookVisCountsScratch = new Uint32Array(numGroups);
+        this.lookMaxWgXScratch = new Uint32Array(numGroups);
         this.groupInFrustumScratch = new Uint8Array(numGroups);
       }
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
       const shadVisCounts = this.shadVisCountsScratch;
       const shadMaxWgX = this.shadMaxWgXScratch;
+      const lookVisCounts = this.lookVisCountsScratch;
+      const lookMaxWgX = this.lookMaxWgXScratch;
+      const runLookahead = this.hasLookahead && willReadFeedback;
+      let anyLookaheadVis = false;
+      const baseLookErr = Math.max(0.25, settings.errorThresholdPx);
+      const effLookThresh = baseLookErr * this.lookaheadErrScale;
+      // Strictly below on-screen GPU request priority (~baseErr * 1024) so visible frames always win!
+      const maxLookPrio = Math.max(16, Math.min(768, Math.floor(baseLookErr * 512)));
+      const stampLookLru = !arenaAtCap;
       for (let gi = 0; gi < numGroups; gi++) {
         const g = this.groups[gi];
         const mr = this.fillInstUniforms(
@@ -3295,10 +3400,38 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           shadVisCounts[gi] = sr.visCount;
           shadMaxWgX[gi] = sr.maxWgX;
         }
+        if (runLookahead) {
+          const lr = this.fillLookaheadUniforms(
+            g,
+            this.lookaheadPos,
+            projScale,
+            effLookThresh,
+            this.lookaheadPrioScale,
+            maxLookPrio,
+            this.lookaheadMaxRadius,
+            this.frameIndex,
+            stampLookLru
+          );
+          lookVisCounts[gi] = lr.visCount;
+          lookMaxWgX[gi] = lr.maxWgX;
+          if (lr.visCount > 0 && lr.maxWgX > 0) anyLookaheadVis = true;
+        }
       }
       const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
       uploadedBytes += instUploadBytes;
       this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
+      if (runLookahead && anyLookaheadVis) {
+        const lookSliceOff = numGroups * 2 * INST_UNIFORM_STRIDE;
+        const lookSliceBytes = numGroups * INST_UNIFORM_STRIDE;
+        uploadedBytes += lookSliceBytes;
+        this.device.queue.writeBuffer(
+          this.allInstUniformBuf!,
+          lookSliceOff,
+          this.allInstUniformArr!,
+          lookSliceOff,
+          lookSliceBytes
+        );
+      }
 
       // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
       // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
@@ -3372,7 +3505,20 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           cullPass.dispatchWorkgroups(mwg, mvc, 1);
         }
       }
+      // Optional GPU-driven spatial lookahead prefetch (runs inside the same compute pass on feedback frames only!)
+      if (runLookahead && anyLookaheadVis) {
+        cullPass.setPipeline(this.cullLookaheadRequestsPipeline);
+        for (let gi = 0; gi < numGroups; gi++) {
+          const lvc = lookVisCounts[gi];
+          const lwg = lookMaxWgX[gi];
+          if (lvc > 0 && lwg > 0) {
+            cullPass.setBindGroup(0, this.groups[gi].lookaheadComputeBG);
+            cullPass.dispatchWorkgroups(lwg, lvc, 1);
+          }
+        }
+      }
       if (shouldUpdateShadow) {
+        cullPass.setPipeline(this.cullPipeline);
         for (const g of this.groups) {
           const svc = shadVisCounts[g.groupIndex];
           const swg = shadMaxWgX[g.groupIndex];
@@ -3806,7 +3952,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     //   stamps across ALL slices so SharedGpuPageArena builds its exact-span admission cache ONCE per frame!
     this.feedbackRing.beginAsyncReadback(slotIdx, (snaps) => {
       if (this.destroyed) return;
-      this.updateLookaheadDemand();
       const n = Math.min(this.groups.length, snaps.length);
       for (let i = 0; i < n; i++) {
         const s = snaps[i];

@@ -116,15 +116,6 @@ export class StreamingManager {
   private subtreePrioGen = 1;
   private pendingIdsScratch: Uint32Array;
   private pendingPriosScratch: Uint32Array;
-  private lookaheadGroupPrio: Uint32Array;
-  private lookaheadGroupStamp: Uint32Array;
-  private lookaheadGroupGen = 1;
-  private lookaheadGroupList: number[] = [];
-  private lookaheadVisitStamp: Uint32Array;
-  private lookaheadVisitGen = 1;
-  private lookaheadQueue: Int32Array;
-  private rootGroupIds: number[] = [];
-  private zeroGroupRequests: Uint32Array;
   private lastAdmissionClipped = false;
   private readonly poolGroupReady: Uint8Array | null;
   private readonly poolPageToSlot: Int32Array | null;
@@ -218,19 +209,6 @@ export class StreamingManager {
     this.prevDemandStamp = new Uint32Array(totalP);
     this.pendingIdsScratch = new Uint32Array(totalP);
     this.pendingPriosScratch = new Uint32Array(totalP);
-    this.lookaheadGroupPrio = new Uint32Array(totalG);
-    this.lookaheadGroupStamp = new Uint32Array(totalG);
-    this.lookaheadVisitStamp = new Uint32Array(totalG);
-    this.lookaheadQueue = new Int32Array(totalG);
-    this.zeroGroupRequests = new Uint32Array(totalG);
-    for (let g = 0; g < totalG; g++) {
-      if (meta.groups[g].parentGroups.length === 0) {
-        this.rootGroupIds.push(g);
-      }
-    }
-    if (this.rootGroupIds.length === 0 && totalG > 0) {
-      this.rootGroupIds.push(meta.header.rootGroupId);
-    }
     this.pageLodArr = new Uint8Array(totalP);
     this.pageByteSizeArr = new Uint32Array(totalP);
     for (let pid = 0; pid < totalP; pid++) {
@@ -488,156 +466,6 @@ export class StreamingManager {
     return this.readyToInstall.size;
   }
 
-  clearLookaheadDemand(): void {
-    this.lookaheadGroupList.length = 0;
-    this.lookaheadGroupGen++;
-    if (this.lookaheadGroupGen >= 0x7fffffff) {
-      this.lookaheadGroupStamp.fill(0);
-      this.lookaheadGroupGen = 1;
-    }
-  }
-
-  /**
-   * Pure CPU top-down Group-DAG BFS from a lookahead world position.
-   * Records lower-priority prefetch group hints (strictly capped below on-screen GPU demand)
-   * with zero allocations and bounded per-instance visit budget.
-   */
-  addLookaheadDemandForInstance(
-    lookPosX: number,
-    lookPosY: number,
-    lookPosZ: number,
-    projScale: number,
-    effThreshPx: number,
-    prioScale: number,
-    maxLookaheadPrio: number,
-    modelMat: Float32Array | null = null,
-    modelOffset = 0,
-    maxScale = 1.0,
-    visitBudget = 1536
-  ): void {
-    if (this.destroyed || projScale <= 0 || effThreshPx <= 0) return;
-    const bounds = this.meta.groupBounds;
-    const cOff = this.groupChildOff;
-    const cFlat = this.groupChildFlat;
-    const rootGid = this.meta.header.rootGroupId;
-
-    let vGen = ++this.lookaheadVisitGen;
-    if (vGen >= 0x7fffffff) {
-      this.lookaheadVisitStamp.fill(0);
-      this.lookaheadVisitGen = 1;
-      vGen = 1;
-    }
-    const vStamp = this.lookaheadVisitStamp;
-    const queue = this.lookaheadQueue;
-    const laStamp = this.lookaheadGroupStamp;
-    const laPrio = this.lookaheadGroupPrio;
-    const laGen = this.lookaheadGroupGen;
-    const laList = this.lookaheadGroupList;
-
-    const m0 = modelMat ? modelMat[modelOffset + 0] : 1;
-    const m1 = modelMat ? modelMat[modelOffset + 1] : 0;
-    const m2 = modelMat ? modelMat[modelOffset + 2] : 0;
-    const m4 = modelMat ? modelMat[modelOffset + 4] : 0;
-    const m5 = modelMat ? modelMat[modelOffset + 5] : 1;
-    const m6 = modelMat ? modelMat[modelOffset + 6] : 0;
-    const m8 = modelMat ? modelMat[modelOffset + 8] : 0;
-    const m9 = modelMat ? modelMat[modelOffset + 9] : 0;
-    const m10 = modelMat ? modelMat[modelOffset + 10] : 1;
-    const m12 = modelMat ? modelMat[modelOffset + 12] : 0;
-    const m13 = modelMat ? modelMat[modelOffset + 13] : 0;
-    const m14 = modelMat ? modelMat[modelOffset + 14] : 0;
-
-    let qHead = 0;
-    let qTail = 0;
-    for (let i = 0; i < this.rootGroupIds.length; i++) {
-      const rg = this.rootGroupIds[i];
-      vStamp[rg] = vGen;
-      queue[qTail++] = rg;
-    }
-
-    let visits = 0;
-    while (qHead < qTail && visits < visitBudget) {
-      const g = queue[qHead++];
-      visits++;
-
-      const bOff = g * 5;
-      const lx = bounds[bOff + 0];
-      const ly = bounds[bOff + 1];
-      const lz = bounds[bOff + 2];
-      const lr = bounds[bOff + 3];
-      const le = bounds[bOff + 4];
-
-      let wx: number, wy: number, wz: number;
-      if (modelMat) {
-        wx = m0 * lx + m4 * ly + m8 * lz + m12;
-        wy = m1 * lx + m5 * ly + m9 * lz + m13;
-        wz = m2 * lx + m6 * ly + m10 * lz + m14;
-      } else {
-        wx = lx;
-        wy = ly;
-        wz = lz;
-      }
-      const dx = wx - lookPosX;
-      const dy = wy - lookPosY;
-      const dz = wz - lookPosZ;
-      const dist = Math.hypot(dx, dy, dz);
-      const worldR = lr * maxScale;
-      const denom = dist - worldR > 0.08 ? dist - worldR : 0.08;
-      const isRoot = g === rootGid || le >= 1e20;
-      const errPx = isRoot ? 1e20 : (le * maxScale * projScale) / denom;
-
-      if (!isRoot && errPx <= effThreshPx) {
-        continue;
-      }
-
-      const cs = cOff[g];
-      const ce = cOff[g + 1];
-      let anyChildQualifies = false;
-      for (let ci = cs; ci < ce; ci++) {
-        const cg = cFlat[ci];
-        const cb = cg * 5;
-        const ceErr = bounds[cb + 4];
-        const clx = bounds[cb + 0];
-        const cly = bounds[cb + 1];
-        const clz = bounds[cb + 2];
-        const cwr = bounds[cb + 3] * maxScale;
-        let cwx: number, cwy: number, cwz: number;
-        if (modelMat) {
-          cwx = m0 * clx + m4 * cly + m8 * clz + m12;
-          cwy = m1 * clx + m5 * cly + m9 * clz + m13;
-          cwz = m2 * clx + m6 * cly + m10 * clz + m14;
-        } else {
-          cwx = clx;
-          cwy = cly;
-          cwz = clz;
-        }
-        const cd = Math.hypot(cwx - lookPosX, cwy - lookPosY, cwz - lookPosZ);
-        const cDenom = cd - cwr > 0.08 ? cd - cwr : 0.08;
-        const cErrPx = (ceErr * maxScale * projScale) / cDenom;
-        if (cErrPx > effThreshPx) {
-          anyChildQualifies = true;
-          if (vStamp[cg] !== vGen) {
-            vStamp[cg] = vGen;
-            queue[qTail++] = cg;
-          }
-        }
-      }
-
-      // Record non-root target-cut / frontier groups for prefetch!
-      if (!isRoot && !anyChildQualifies) {
-        const rawP = Math.floor(errPx * 1024.0 * prioScale);
-        const p = rawP < 1 ? 1 : rawP > maxLookaheadPrio ? maxLookaheadPrio : rawP;
-        if (laStamp[g] !== laGen) {
-          laStamp[g] = laGen;
-          laPrio[g] = p;
-          laList.push(g);
-        } else if (p > laPrio[g]) {
-          laPrio[g] = p;
-        }
-      }
-    }
-  }
-
   /**
    * Phase 1 of zero-GC GPU feedback: scans missing groups, walks ancestor cones, stamps protected resident
    * pages directly into a flat Uint32Array (zero Set allocs), and sorts missing candidates with native V8
@@ -669,9 +497,8 @@ export class StreamingManager {
     }
     const curPGen = this.protectedStampGen;
 
-    // Zero-scan fast-path when GPU reported 0 missing groups AND no lookahead prefetch hints exist!
-    const hasLookahead = this.lookaheadGroupList.length > 0;
-    if (reportedRequestedGroups === 0 && !hasLookahead) {
+    // Zero-scan fast-path when GPU reported 0 missing groups!
+    if (reportedRequestedGroups === 0) {
       if (useStampPool) {
         (this.pool as unknown as { setProtectedStamp: (s: Uint32Array | null, g: number) => void }).setProtectedStamp(
           this.protectedStampArr,
@@ -688,9 +515,6 @@ export class StreamingManager {
       }
       return;
     }
-
-    // Avoid reading stale cpuGroupRequests when feedback ring skipped copying it on 0 GPU requests!
-    const reqArr = reportedRequestedGroups === 0 ? this.zeroGroupRequests : groupRequests;
 
     // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone!
     // When DAG groups are topologically ordered (pg < g or pg > g), a single non-recursive linear pass
@@ -757,16 +581,6 @@ export class StreamingManager {
     }
 
     if (this.dagTopoOrder !== 0) {
-      // Seed CPU lookahead prefetch groups directly into visitedPrio (bit 31 = 0 -> ghost-bypass friendly!).
-      if (hasLookahead) {
-        const laList = this.lookaheadGroupList;
-        const laPrio = this.lookaheadGroupPrio;
-        for (let i = 0; i < laList.length; i++) {
-          const lg = laList[i];
-          const lp = laPrio[lg];
-          if (lp > visitedPrio[lg]) visitedPrio[lg] = lp;
-        }
-      }
       // Zero-closure, zero-virtual-call, zero-Map/Set flat CSR topological sweep!
       const gPages = this.groupPageIds;
       const pOff = this.groupParentOff;
@@ -785,13 +599,13 @@ export class StreamingManager {
         if (reverse) {
           while (
             g >= 3 &&
-            (reqArr[g] |
+            (groupRequests[g] |
               visitedPrio[g] |
-              reqArr[g - 1] |
+              groupRequests[g - 1] |
               visitedPrio[g - 1] |
-              reqArr[g - 2] |
+              groupRequests[g - 2] |
               visitedPrio[g - 2] |
-              reqArr[g - 3] |
+              groupRequests[g - 3] |
               visitedPrio[g - 3]) === 0
           ) {
             g -= 4;
@@ -800,13 +614,13 @@ export class StreamingManager {
         } else {
           while (
             g < end4 &&
-            (reqArr[g] |
+            (groupRequests[g] |
               visitedPrio[g] |
-              reqArr[g + 1] |
+              groupRequests[g + 1] |
               visitedPrio[g + 1] |
-              reqArr[g + 2] |
+              groupRequests[g + 2] |
               visitedPrio[g + 2] |
-              reqArr[g + 3] |
+              groupRequests[g + 3] |
               visitedPrio[g + 3]) === 0
           ) {
             g += 4;
@@ -814,7 +628,7 @@ export class StreamingManager {
           if (g >= totalGroups) break;
         }
 
-        const rawReq = reqArr[g];
+        const rawReq = groupRequests[g];
         const propP = visitedPrio[g];
         if (propP !== 0) visitedPrio[g] = 0;
         const reqP = rawReq & 0x0fffffff;
@@ -939,63 +753,51 @@ export class StreamingManager {
       }
     } else {
       // General fallback: 4-way unrolled sparse scan with exact early-exit + memoized DAG walk
-      if (reportedRequestedGroups !== 0) {
-        const targetNonZero = reportedRequestedGroups > 0 ? reportedRequestedGroups : 0x7fffffff;
-        let foundNonZero = 0;
-        let gid = 0;
-        const end4 = totalGroups & ~3;
-        for (; gid < end4; gid += 4) {
-          const p0 = reqArr[gid] & 0x0fffffff;
-          const p1 = reqArr[gid + 1] & 0x0fffffff;
-          const p2 = reqArr[gid + 2] & 0x0fffffff;
-          const p3 = reqArr[gid + 3] & 0x0fffffff;
-          if ((p0 | p1 | p2 | p3) === 0) continue;
-          if (p0 !== 0) {
-            foundNonZero++;
-            if (!this.pool.isGroupReady(gid)) {
-              this.addGroupDemandWithAncestors(gid, p0, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-            }
+      const targetNonZero = reportedRequestedGroups > 0 ? reportedRequestedGroups : 0x7fffffff;
+      let foundNonZero = 0;
+      let gid = 0;
+      const end4 = totalGroups & ~3;
+      for (; gid < end4; gid += 4) {
+        const p0 = groupRequests[gid] & 0x0fffffff;
+        const p1 = groupRequests[gid + 1] & 0x0fffffff;
+        const p2 = groupRequests[gid + 2] & 0x0fffffff;
+        const p3 = groupRequests[gid + 3] & 0x0fffffff;
+        if ((p0 | p1 | p2 | p3) === 0) continue;
+        if (p0 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid)) {
+            this.addGroupDemandWithAncestors(gid, p0, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
           }
-          if (p1 !== 0) {
-            foundNonZero++;
-            if (!this.pool.isGroupReady(gid + 1)) {
-              this.addGroupDemandWithAncestors(gid + 1, p1, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-            }
+        }
+        if (p1 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 1)) {
+            this.addGroupDemandWithAncestors(gid + 1, p1, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
           }
-          if (p2 !== 0) {
-            foundNonZero++;
-            if (!this.pool.isGroupReady(gid + 2)) {
-              this.addGroupDemandWithAncestors(gid + 2, p2, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-            }
+        }
+        if (p2 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 2)) {
+            this.addGroupDemandWithAncestors(gid + 2, p2, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
           }
-          if (p3 !== 0) {
-            foundNonZero++;
-            if (!this.pool.isGroupReady(gid + 3)) {
-              this.addGroupDemandWithAncestors(gid + 3, p3, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-            }
+        }
+        if (p3 !== 0) {
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid + 3)) {
+            this.addGroupDemandWithAncestors(gid + 3, p3, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
+          }
+        }
+        if (foundNonZero >= targetNonZero) break;
+      }
+      if (foundNonZero < targetNonZero) {
+        for (; gid < totalGroups; gid++) {
+          const prio = groupRequests[gid] & 0x0fffffff;
+          if (prio === 0) continue;
+          foundNonZero++;
+          if (!this.pool.isGroupReady(gid)) {
+            this.addGroupDemandWithAncestors(gid, prio, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
           }
           if (foundNonZero >= targetNonZero) break;
-        }
-        if (foundNonZero < targetNonZero) {
-          for (; gid < totalGroups; gid++) {
-            const prio = reqArr[gid] & 0x0fffffff;
-            if (prio === 0) continue;
-            foundNonZero++;
-            if (!this.pool.isGroupReady(gid)) {
-              this.addGroupDemandWithAncestors(gid, prio, visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-            }
-            if (foundNonZero >= targetNonZero) break;
-          }
-        }
-      }
-      if (hasLookahead) {
-        const laList = this.lookaheadGroupList;
-        const laPrio = this.lookaheadGroupPrio;
-        for (let i = 0; i < laList.length; i++) {
-          const lg = laList[i];
-          if (!this.pool.isGroupReady(lg)) {
-            this.addGroupDemandWithAncestors(lg, laPrio[lg], visitedPrio, visitedList, rawDemand, rawList, protectedRes, protStamp, curPGen);
-          }
         }
       }
     }

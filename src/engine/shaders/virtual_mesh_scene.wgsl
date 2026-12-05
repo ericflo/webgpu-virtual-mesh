@@ -648,6 +648,124 @@ fn cull_warmup_requests(
   }
 }
 
+// Pure GPU-driven spatial lookahead streaming prefetch pass:
+// Evaluates cluster LOD error from a caller-supplied lookahead world position (no frustum/Hi-Z clip)
+// and atomically seeds lower-priority (bit 31 = 0, strictly capped below on-screen GPU demand)
+// groupRequests directly into the existing coalesced feedback buffer.
+@compute @workgroup_size(64)
+fn cull_lookahead_requests(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>
+) {
+  let totalClusters = u.params1.z;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
+
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
+
+  let instIdx = getVisibleInstIdx(visSlot);
+  let groupIdx = bitcast<u32>(u.matExtra.w);
+  let model = instances[instIdx].model;
+  let sc = instances[instIdx].instInfo.x;
+  let lookPos = u.cullCamPosAndThresh.xyz;
+  let effThresh = u.cullCamPosAndThresh.w;
+  let projScale = u.camPosAndProjScale.w;
+
+  let hotBase = cid * 6u;
+  let parentErrRaw = bitcast<f32>(clustersRaw[hotBase + 4u]);
+  let lodAndGroup = clustersRaw[hotBase + 5u];
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+  let isUniformScale = instances[instIdx].instInfo.z > 0.5;
+  var lCam = vec3<f32>(0.0);
+  if (isUniformScale) {
+    let invSc2 = 1.0 / (sc * sc);
+    let camD = lookPos - model[3].xyz;
+    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+  }
+  var parentErrPx: f32;
+  if (parentErrRaw > 1e20) {
+    parentErrPx = 1e20;
+  } else if (parentErrRaw < 0.0) {
+    parentErrPx = 0.0;
+  } else if (isUniformScale) {
+    let ps = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
+    let dist = max(length(ps.xyz - lCam) - ps.w, 0.08 / sc);
+    parentErrPx = (parentErrRaw * projScale) / dist;
+  } else {
+    let ps = vec4<f32>(
+      bitcast<f32>(clustersRaw[hotBase + 0u]),
+      bitcast<f32>(clustersRaw[hotBase + 1u]),
+      bitcast<f32>(clustersRaw[hotBase + 2u]),
+      bitcast<f32>(clustersRaw[hotBase + 3u])
+    );
+    let wPs = transformSphereMat(ps, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wPs, lookPos, projScale);
+  }
+  if (parentErrPx <= effThresh) { return; }
+
+  let coldBase = totalClusters * 6u + cid * 14u;
+  let pageId = clustersRaw[coldBase + 10u] & 0xFFFFu;
+  let slot = pageTable[pageId];
+  let ownGrpReady = isGroupReady(ownGroupId);
+  if (slot == PAGE_NOT_RESIDENT && ownGrpReady) { return; }
+  let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
+
+  let childGroupId = clustersRaw[coldBase + 11u];
+  let ownErrRaw = bitcast<f32>(clustersRaw[coldBase + 8u]);
+  var ownErrPx: f32;
+  if (ownErrRaw < 0.0) {
+    ownErrPx = 0.0;
+  } else if (ownErrRaw > 1e20) {
+    ownErrPx = 1e20;
+  } else {
+    let ownSphere = vec4<f32>(
+      bitcast<f32>(clustersRaw[coldBase + 4u]),
+      bitcast<f32>(clustersRaw[coldBase + 5u]),
+      bitcast<f32>(clustersRaw[coldBase + 6u]),
+      bitcast<f32>(clustersRaw[coldBase + 7u])
+    );
+    if (isUniformScale) {
+      let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
+      ownErrPx = (ownErrRaw * projScale) / dist;
+    } else {
+      let wOwn = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwn, lookPos, projScale);
+    }
+  }
+
+  let wantsFiner = (childGroupId != INVALID_GROUP) && (ownErrPx > effThresh);
+  let prioScale = u.matExtra.x;
+  let maxPrio = u.matExtra.z;
+  let flags = u.params0.z;
+
+  if (!wantsFiner) {
+    if (!isReady) {
+      // Bit 31 intentionally 0: lower-priority, ghost-bypass-friendly lookahead prefetch!
+      let prio = u32(clamp(parentErrPx * 1024.0 * prioScale, 1.0, maxPrio));
+      let prev = atomicMax(&groupRequests[ownGroupId], prio);
+      if (prev == 0u) { atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u); }
+    } else if ((flags & 32u) != 0u) {
+      let curF = u.params0.x;
+      if (pageLastUsed[pageId] != curF) {
+        pageLastUsed[pageId] = curF;
+      }
+    }
+  } else if (isReady && !isGroupReady(childGroupId)) {
+    let prio = u32(clamp(ownErrPx * 1024.0 * prioScale, 1.0, maxPrio));
+    let prev = atomicMax(&groupRequests[childGroupId], prio);
+    if (prev == 0u) { atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u); }
+  }
+}
+
 @compute @workgroup_size(64)
 fn cull_scene(
   @builtin(global_invocation_id) gid: vec3<u32>,
