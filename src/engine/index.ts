@@ -33,6 +33,7 @@ export { GpuPagePool, type IPagePool, type PoolUploadStats } from './gpu-pool.ts
 export {
   StreamingManager,
   type NetworkSimulationConfig,
+  type StreamingLookaheadOptions,
   type StreamingStats,
 } from './streaming-manager.ts';
 export { MultiAssetStreamCoordinator } from './multi-stream.ts';

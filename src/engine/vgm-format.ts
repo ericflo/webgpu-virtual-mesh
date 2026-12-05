@@ -83,6 +83,10 @@ export interface VgmMetadata {
   groups: GroupDirEntry[];
   /** 1 iff every cluster in group g refines to a child group (non-root, non-leaf -> safe for ghost bypass!). */
   groupCanBypass: Uint8Array;
+  /** Packed per-group watertight bounds: G * 5 floats [x, y, z, radius, error] in local asset space. */
+  readonly groupBounds: Float32Array;
+  /** Maximum finite error across non-root groups (enables O(1) distance culling for lookahead prefetch). */
+  readonly maxNonRootGroupError: number;
   rootPagesData: Map<number, Uint8Array>;
   lod0PageIds: number[];
   initialBytesDownloaded: number;
@@ -287,17 +291,33 @@ function parseVmt3MetaPrefix(
   const aMin = header.aabbMin;
   const ext = header.aabbExtent;
   const inv65535 = 1.0 / 65535.0;
+  const groupBounds = new Float32Array(G * 5);
   const gx = new Float32Array(G);
   const gy = new Float32Array(G);
   const gz = new Float32Array(G);
   const gr = new Float32Array(G);
   const ge = new Float32Array(G);
+  let maxNonRootGroupError = 0;
   for (let g = 0; g < G; g++) {
-    gx[g] = aMin[0] + qx[g] * inv65535 * ext[0];
-    gy[g] = aMin[1] + qy[g] * inv65535 * ext[1];
-    gz[g] = aMin[2] + qz[g] * inv65535 * ext[2];
-    gr[g] = uf16ToF32(qr[g]);
-    ge[g] = uf16ToF32(qe[g]);
+    const x = aMin[0] + qx[g] * inv65535 * ext[0];
+    const y = aMin[1] + qy[g] * inv65535 * ext[1];
+    const z = aMin[2] + qz[g] * inv65535 * ext[2];
+    const r = uf16ToF32(qr[g]);
+    const e = uf16ToF32(qe[g]);
+    gx[g] = x;
+    gy[g] = y;
+    gz[g] = z;
+    gr[g] = r;
+    ge[g] = e;
+    const bOff = g * 5;
+    groupBounds[bOff + 0] = x;
+    groupBounds[bOff + 1] = y;
+    groupBounds[bOff + 2] = z;
+    groupBounds[bOff + 3] = r;
+    groupBounds[bOff + 4] = e;
+    if (g !== header.rootGroupId && e < 1e20 && e > maxNonRootGroupError) {
+      maxNonRootGroupError = e;
+    }
   }
 
   // 1. Reconstruct PageDirectory + per-cluster pageId lookup
@@ -464,6 +484,8 @@ function parseVmt3MetaPrefix(
     pages,
     groups,
     groupCanBypass,
+    groupBounds,
+    maxNonRootGroupError,
     rootPagesData,
     lod0PageIds,
     initialBytesDownloaded: buffer.byteLength,

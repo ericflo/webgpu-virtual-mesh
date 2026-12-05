@@ -8,6 +8,7 @@ import { OrbitCamera, type CameraPose, type Vec3 } from './math.ts';
 import {
   StreamingManager,
   type NetworkSimulationConfig,
+  type StreamingLookaheadOptions,
   type StreamingStats,
 } from './streaming-manager.ts';
 import type { VgmMetadata } from './vgm-format.ts';
@@ -812,6 +813,10 @@ export class VirtualMeshRenderer {
     p2?: [number, number, number]
   ): void {
     this.sceneRenderer?.setDynamicParams(p0, p1, p2);
+  }
+
+  setStreamingLookaheadPos(pos: Vec3 | null, options?: StreamingLookaheadOptions): void {
+    this.sceneRenderer?.setStreamingLookaheadPos(pos, options);
   }
 
   async loadScene(scene: VirtualMeshSceneDefinition, initialCamera?: CameraPose): Promise<void> {

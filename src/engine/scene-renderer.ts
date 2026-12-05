@@ -23,7 +23,7 @@ import {
 import type { HdrPostProcessor } from './postprocess.ts';
 import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
 import { MultiAssetStreamCoordinator } from './multi-stream.ts';
-import { StreamingManager } from './streaming-manager.ts';
+import { StreamingManager, type StreamingLookaheadOptions } from './streaming-manager.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
 import {
@@ -350,6 +350,14 @@ export class VirtualMeshSceneRenderer {
   private dynamicParams0: [number, number, number, number] = [0, 0, 0, 0];
   private dynamicParams1: [number, number, number, number] = [0, 0, 0, 0];
   private dynamicParams2: [number, number, number] = [0, 0, 0];
+  private hasLookahead = false;
+  private lookaheadPos: Vec3 = [0, 0, 0];
+  private lookaheadMaxRadius = 260.0;
+  private lookaheadErrScale = 1.5;
+  private lookaheadPrioScale = 0.25;
+  private lookaheadDirty = false;
+  private lastProjScale = 900.0;
+  private lastErrorThresholdPx = 1.2;
   private movingInstanceShadowDirty = false;
   private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
@@ -2243,6 +2251,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.lastInstallFrame = this.frameIndex;
     this.shadowDirty = true;
     this.stationaryCullSettled = 0;
+    this.lookaheadDirty = this.hasLookahead;
   }
 
   resetPoolsToRoot(): void {
@@ -2253,6 +2262,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.shadowDirty = true;
     this.shadowPendingInstallRefresh = false;
     this.stationaryCullSettled = 0;
+    this.lookaheadDirty = this.hasLookahead;
     for (const g of this.groups) {
       g.streaming.resetCountersAndAbort();
     }
@@ -2379,6 +2389,103 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.stationaryCullSettled = 0;
     this.movingInstanceShadowDirty = true;
     return true;
+  }
+
+  /**
+   * Optional generic streaming lookahead point: pre-warms geometry pages around a world position
+   * ahead of fast camera motion via pure CPU Group-DAG BFS (0 ms GPU cost, strictly lower priority
+   * than visible on-screen GPU demand). Pass null to disable.
+   */
+  setStreamingLookaheadPos(pos: Vec3 | null, options?: StreamingLookaheadOptions): void {
+    if (!pos) {
+      if (this.hasLookahead) {
+        this.hasLookahead = false;
+        this.lookaheadDirty = true;
+      }
+      return;
+    }
+    const maxR = options?.maxRadius ?? 260.0;
+    const errSc = Math.max(0.5, options?.errorThresholdScale ?? 1.5);
+    const prioSc = Math.max(0.02, Math.min(0.75, options?.priorityScale ?? 0.25));
+    const movedSq =
+      (pos[0] - this.lookaheadPos[0]) * (pos[0] - this.lookaheadPos[0]) +
+      (pos[1] - this.lookaheadPos[1]) * (pos[1] - this.lookaheadPos[1]) +
+      (pos[2] - this.lookaheadPos[2]) * (pos[2] - this.lookaheadPos[2]);
+    if (
+      !this.hasLookahead ||
+      movedSq > 0.25 ||
+      maxR !== this.lookaheadMaxRadius ||
+      errSc !== this.lookaheadErrScale ||
+      prioSc !== this.lookaheadPrioScale
+    ) {
+      this.hasLookahead = true;
+      this.lookaheadPos[0] = pos[0];
+      this.lookaheadPos[1] = pos[1];
+      this.lookaheadPos[2] = pos[2];
+      this.lookaheadMaxRadius = maxR;
+      this.lookaheadErrScale = errSc;
+      this.lookaheadPrioScale = prioSc;
+      this.lookaheadDirty = true;
+    }
+  }
+
+  private updateLookaheadDemand(): void {
+    const n = this.groups.length;
+    for (let i = 0; i < n; i++) {
+      this.groups[i].streaming.clearLookaheadDemand();
+    }
+    if (!this.hasLookahead) return;
+
+    const lx = this.lookaheadPos[0];
+    const ly = this.lookaheadPos[1];
+    const lz = this.lookaheadPos[2];
+    const projScale = this.lastProjScale;
+    const baseErr = Math.max(0.25, this.lastErrorThresholdPx);
+    const effThresh = baseErr * this.lookaheadErrScale;
+    const prioScale = this.lookaheadPrioScale;
+    // Strictly below real GPU minimum request priority (~baseErr * 1024) so on-screen demand always wins!
+    const maxLookaheadPrio = Math.max(16, Math.min(768, Math.floor(baseErr * 512)));
+    const maxRadius = this.lookaheadMaxRadius;
+
+    for (let gi = 0; gi < n; gi++) {
+      const g = this.groups[gi];
+      const maxErr = g.meta.maxNonRootGroupError;
+      if (maxErr <= 0) continue;
+      const spheres = g.instanceWorldSpheres;
+      const scales = g.instanceMaxScales;
+      const cpu = g.instanceCpuData;
+      const instCount = g.instanceCount;
+      let budget = 1536;
+      for (let ii = 0; ii < instCount && budget > 0; ii++) {
+        const sOff = ii * 4;
+        const wx = spheres[sOff + 0];
+        const wy = spheres[sOff + 1];
+        const wz = spheres[sOff + 2];
+        const wr = spheres[sOff + 3];
+        const dx = wx - lx;
+        const dy = wy - ly;
+        const dz = wz - lz;
+        const dSq = dx * dx + dy * dy + dz * dz;
+        const sc = scales[ii];
+        const maxLodDist = wr + (maxErr * sc * projScale) / effThresh;
+        const capDist = maxRadius > 0 ? Math.min(maxRadius + wr, maxLodDist) : maxLodDist;
+        if (dSq > capDist * capDist) continue;
+        g.streaming.addLookaheadDemandForInstance(
+          lx,
+          ly,
+          lz,
+          projScale,
+          effThresh,
+          prioScale,
+          maxLookaheadPrio,
+          cpu,
+          ii * 40,
+          sc,
+          Math.min(512, budget)
+        );
+        budget -= 128;
+      }
+    }
   }
 
   setDirectLookAtCamera(
@@ -2986,10 +3093,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       shadowProjScale = SHADOW_MAP_SIZE / (2.0 * shadowHalfExt); // exact orthographic shadow texels/meter!
     }
 
+    // Cache current camera projection scale & LOD error threshold for optional CPU lookahead prefetch!
+    this.lastProjScale = (height * 0.5) / Math.tan((camera.fovYDeg * Math.PI) / 360.0);
+    this.lastErrorThresholdPx = settings.errorThresholdPx;
+
     // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
     // skip 150K+ unused debug-counter L2 atomics while feedback frames report 100% exact stats!
     const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
-    let anyActiveFb = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved;
+    let anyActiveFb = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved || this.lookaheadDirty;
     if (!anyActiveFb) {
       for (let gi = 0; gi < this.groups.length; gi++) {
         const g = this.groups[gi];
@@ -3681,6 +3792,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const pendingFeedbackSlot = this.feedbackRing
       ? this.feedbackRing.encodeIfReady(encoder, this.feedbackSources, this.frameIndex, fbInterval)
       : -1;
+    if (pendingFeedbackSlot >= 0) {
+      this.lookaheadDirty = false;
+    }
 
     return { uploadedBytes, pendingFeedbackSlot, frameIndex: this.frameIndex, tsMask };
   }
@@ -3692,6 +3806,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     //   stamps across ALL slices so SharedGpuPageArena builds its exact-span admission cache ONCE per frame!
     this.feedbackRing.beginAsyncReadback(slotIdx, (snaps) => {
       if (this.destroyed) return;
+      this.updateLookaheadDemand();
       const n = Math.min(this.groups.length, snaps.length);
       for (let i = 0; i < n; i++) {
         const s = snaps[i];
