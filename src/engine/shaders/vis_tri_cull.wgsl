@@ -19,7 +19,7 @@ struct TriCullParams {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  globalInstAndVert: u32, // (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
+  globalInstAndVert: u32, // (groupIdPlus1_hi & 1u) << 28 | (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
   instAndTri: u32,        // (bv & 31u) << 25 | (groupIdPlus1 & 31u) << 20 | (triCnt & 0xFFu) << 12 | (instIdx & 0xFFFu)
   dataBaseWord: u32,
   h0: u32,
@@ -149,7 +149,7 @@ fn tri_cull_scene(
     let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
     let vertCount = min(256u, (vis.globalInstAndVert >> 14u) & 511u);
     let triCount = (vis.instAndTri >> 12u) & 0xFFu;
-    let groupIdPlus1 = (vis.instAndTri >> 20u) & 31u;
+    let groupIdPlus1 = ((vis.instAndTri >> 20u) & 31u) | (((vis.globalInstAndVert >> 28u) & 1u) << 5u);
     let dataBaseWord = vis.dataBaseWord;
     let h0 = vis.h0;
     let h1 = vis.h1;
@@ -285,7 +285,7 @@ fn tri_cull_scene(
         }
       }
       if (keep) {
-        packedVis = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (lid.x & 0x7Fu);
+        packedVis = (groupIdPlus1 << 26u) | ((visIdx & 0x7FFFFu) << 7u) | (lid.x & 0x7Fu);
         packedIdx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
         atomicOr(&smMask[lid.x >> 5u], 1u << (lid.x & 31u));
       }

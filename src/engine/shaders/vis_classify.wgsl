@@ -1,7 +1,7 @@
-// 16x16 Screen-Tile Visibility Buffer Classifier for Multi-Asset Deferred Material Resolve
+// 8x8 Screen-Tile Visibility Buffer Classifier for Multi-Asset Deferred Material Resolve
 // Scans the r32uint Visibility Buffer once (~0.06 ms GPU) and builds compact per-asset
-// DrawIndirect tile lists so each asset material pass ONLY shades the 16x16 tiles where
-// that asset actually has >= 1 visible pixel — zero wasted fullscreen passes!
+// DrawIndirect tile lists (up to 63 unique scene assets) so each asset material pass ONLY
+// shades the 8x8 tiles where that asset actually has >= 1 visible pixel — zero wasted fullscreen passes!
 
 struct TileIndirectArgs {
   vertexCount: u32,
@@ -14,12 +14,12 @@ struct TileIndirectArgs {
 @group(0) @binding(1) var<storage, read_write> tileIndirect: array<TileIndirectArgs>;
 @group(0) @binding(2) var<storage, read_write> tileList: array<u32>;
 
-var<workgroup> wgAssetMask: atomic<u32>;
+var<workgroup> wgAssetMask: array<atomic<u32>, 2>;
 
-@compute @workgroup_size(32)
+@compute @workgroup_size(64)
 fn reset_vis_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
   let idx = gid.x;
-  if (idx < 32u) {
+  if (idx < 64u) {
     tileIndirect[idx].vertexCount = 6u;
     atomicStore(&tileIndirect[idx].instanceCount, 0u);
     tileIndirect[idx].firstVertex = 0u;
@@ -33,8 +33,8 @@ fn classify_vis_tiles(
   @builtin(local_invocation_id) lid: vec3<u32>,
   @builtin(local_invocation_index) lidx: u32
 ) {
-  if (lidx == 0u) {
-    atomicStore(&wgAssetMask, 0u);
+  if (lidx < 2u) {
+    atomicStore(&wgAssetMask[lidx], 0u);
   }
   workgroupBarrier();
 
@@ -45,23 +45,23 @@ fn classify_vis_tiles(
   if (px < dims.x && py < dims.y) {
     let v = textureLoad(visTex, vec2<i32>(i32(px), i32(py)), 0).r;
     if (v != 0u) {
-      let gIdx = (v >> 27u) - 1u;
-      atomicOr(&wgAssetMask, 1u << gIdx);
+      let gIdx = (v >> 26u) - 1u;
+      if (gIdx < 64u) {
+        atomicOr(&wgAssetMask[gIdx >> 5u], 1u << (gIdx & 31u));
+      }
     }
   }
   workgroupBarrier();
 
-  // Parallel 32-lane tile emission: lanes 0..31 each test their own asset bit in 1 cycle!
-  if (lidx < 32u) {
-    let mask = atomicLoad(&wgAssetMask);
-    if (((mask >> lidx) & 1u) != 0u) {
-      let tilesX = (dims.x + 7u) >> 3u;
-      let tilesY = (dims.y + 7u) >> 3u;
-      let tileStride = tilesX * tilesY;
-      let slot = atomicAdd(&tileIndirect[lidx].instanceCount, 1u);
-      if (slot < tileStride) {
-        tileList[lidx * tileStride + slot] = (wid.x << 16u) | wid.y;
-      }
+  // Parallel 64-lane tile emission: lanes 0..63 each test their own asset bit in 1 cycle!
+  let mask = atomicLoad(&wgAssetMask[lidx >> 5u]);
+  if (((mask >> (lidx & 31u)) & 1u) != 0u) {
+    let tilesX = (dims.x + 7u) >> 3u;
+    let tilesY = (dims.y + 7u) >> 3u;
+    let tileStride = tilesX * tilesY;
+    let slot = atomicAdd(&tileIndirect[lidx].instanceCount, 1u);
+    if (slot < tileStride) {
+      tileList[lidx * tileStride + slot] = (wid.x << 16u) | wid.y;
     }
   }
 }

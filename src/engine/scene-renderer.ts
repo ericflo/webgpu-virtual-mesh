@@ -56,6 +56,8 @@ const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
 const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
+const MAX_VIS_ASSET_GROUPS = 63; // 6-bit VisBuffer groupIdPlus1 (1..63; 0 reserved for sky/background)
+const VIS_TILE_GROUP_SLOTS = 64; // 64-lane parallel tile classifier table size
 const TARGET_MAX_GLOBAL_SURV_TRIS = 8_388_608; // up to 64 MB surviving triangle list (zero overflow on 4K/HiDPI transitions!)
 
 interface SceneAssetGroup {
@@ -466,13 +468,13 @@ export class VirtualMeshSceneRenderer {
   // Scratch math matrices & Hi-Z temporal camera history
   private shadowPlanes = new Float32Array(24);
   private instSortDist = new Float32Array(128);
-  private mainVisCountsScratch = new Uint32Array(32);
-  private mainMaxWgXScratch = new Uint32Array(32);
-  private shadVisCountsScratch = new Uint32Array(32);
-  private shadMaxWgXScratch = new Uint32Array(32);
-  private lookVisCountsScratch = new Uint32Array(32);
-  private lookMaxWgXScratch = new Uint32Array(32);
-  private groupInFrustumScratch = new Uint8Array(32);
+  private mainVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private mainMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private shadVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private shadMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private lookVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private lookMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
+  private groupInFrustumScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
   private lastShadowVP = new Float32Array(16);
   private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
   private lastShadowHalfExt = 0;
@@ -1363,6 +1365,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       totalSceneInstances += byAsset.get(spec.id)!.length;
     }
 
+    if (numGroups > MAX_VIS_ASSET_GROUPS) {
+      throw new Error(
+        `VirtualMeshSceneRenderer supports at most ${MAX_VIS_ASSET_GROUPS} unique virtual-mesh assets per scene (got ${numGroups}).`
+      );
+    }
+
     const ctrlBufBytes = CTRL_GLOBAL_BYTES + Math.max(1, numGroups) * CTRL_GROUP_BYTES;
     this.allMainCtrlBuf = this.device.createBuffer({
       label: 'vgm-scene-all-ctrl-main',
@@ -1958,12 +1966,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const tilesY = Math.max(1, (height + 7) >>> 3);
     const tileIndirectBuf = this.device.createBuffer({
       label: 'vgm-scene-vis-tile-indirect',
-      size: 32 * 16,
+      size: VIS_TILE_GROUP_SLOTS * 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     });
     const tileListBuf = this.device.createBuffer({
       label: 'vgm-scene-vis-tile-list',
-      size: 32 * tilesX * tilesY * 4,
+      size: VIS_TILE_GROUP_SLOTS * tilesX * tilesY * 4,
       usage: GPUBufferUsage.STORAGE,
     });
     const visClassifyBG = this.device.createBindGroup({

@@ -69,7 +69,7 @@ struct MeshInstance {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  globalInstAndVert: u32, // (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
+  globalInstAndVert: u32, // (groupIdPlus1_hi & 1u) << 28 | (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
   instAndTri: u32,        // (bv & 31u) << 25 | (groupIdPlus1 & 31u) << 20 | (triCnt & 0xFFu) << 12 | (instIdx & 0xFFFu)
   dataBaseWord: u32,      // clusterBaseWord + select(3u, 5u, hasUvs)
   h0: u32,                // minX | (minY << 16u)
@@ -1008,11 +1008,11 @@ fn cull_scene(
     let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
     let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
     let globalInstIdx = u.visInstMeta.w + instIdx;
-    let groupIdPlus1 = select(0u, (groupIdx + 1u) & 31u, !isShadow);
+    let groupIdPlus1 = select(0u, (groupIdx + 1u) & 63u, !isShadow);
     visibleList[visIdx] = VisibleInstCluster(
       cid,
-      ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
-      ((bv & 31u) << 25u) | (groupIdPlus1 << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
+      (((groupIdPlus1 >> 5u) & 1u) << 28u) | ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
+      ((bv & 31u) << 25u) | ((groupIdPlus1 & 31u) << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
       dataBaseWord,
       h0,
       h1,
@@ -1223,11 +1223,11 @@ fn cull_scene_phase2(
     let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
     let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
     let globalInstIdx = u.visInstMeta.w + instIdx;
-    let groupIdPlus1 = (groupIdx + 1u) & 31u;
+    let groupIdPlus1 = (groupIdx + 1u) & 63u;
     visibleList[gi] = VisibleInstCluster(
       cid,
-      ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
-      ((bv & 31u) << 25u) | (groupIdPlus1 << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
+      (((groupIdPlus1 >> 5u) & 1u) << 28u) | ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
+      ((bv & 31u) << 25u) | ((groupIdPlus1 & 31u) << 20u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
       dataBaseWord,
       h0,
       h1,
@@ -1430,7 +1430,7 @@ fn vs_scene_vis(
   let corner = vertexIndex - triSlot * 3u;
   let triData = rSurvTris[triSlot];
   let packed = triData.x;
-  let visIdx = (packed >> 7u) & 0xFFFFFu;
+  let visIdx = (packed >> 7u) & 0x7FFFFu;
   let localVert = (triData.y >> (corner * 10u)) & 0x3FFu;
   out.clipPos = pullClusterPosDirect(localVert, visIdx);
   out.visId = packed;
@@ -1819,11 +1819,11 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let px = vec2<i32>(clipPos.xy);
   let visRaw = textureLoad(visTex, px, 0).r;
   let groupIdx = bitcast<u32>(ru.matExtra.w);
-  if (visRaw == 0u || ((visRaw >> 27u) - 1u) != groupIdx) {
+  if (visRaw == 0u || ((visRaw >> 26u) - 1u) != groupIdx) {
     discard;
   }
 
-  let visIdx = (visRaw >> 7u) & 0xFFFFFu;
+  let visIdx = (visRaw >> 7u) & 0x7FFFFu;
   let triIdx = visRaw & 0x7Fu;
   let vis = rVisible[visIdx];
   let instIdx = vis.instAndTri & 0xFFFu;
