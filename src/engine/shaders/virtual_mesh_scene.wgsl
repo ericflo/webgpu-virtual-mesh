@@ -416,11 +416,11 @@ fn resolveCullWorkItem(gid: vec3<u32>, wid: vec3<u32>, lid: vec3<u32>) -> CullWo
     if (visCount == 0u) { return item; }
     var lo = 0u;
     var hi = visCount - 1u;
-    let target = wid.x;
+    let wgIdx = wid.x;
     for (var it = 0u; it < 7u; it = it + 1u) {
       let mid = (lo + hi) >> 1u;
       let midEnd = getVisibleInstMaxWgX(mid) & 0x7FFFu;
-      if (target < midEnd) {
+      if (wgIdx < midEnd) {
         hi = mid;
       } else {
         lo = mid + 1u;
@@ -429,9 +429,9 @@ fn resolveCullWorkItem(gid: vec3<u32>, wid: vec3<u32>, lid: vec3<u32>) -> CullWo
     let visSlot = lo;
     let rawEntry = getVisibleInstMaxWgX(visSlot);
     let curEnd = rawEntry & 0x7FFFu;
-    if (target >= curEnd) { return item; }
+    if (wgIdx >= curEnd) { return item; }
     let prevEnd = select(0u, getVisibleInstMaxWgX(visSlot - 1u) & 0x7FFFu, visSlot > 0u);
-    let cid = (target - prevEnd) * 64u + lid.x;
+    let cid = (wgIdx - prevEnd) * 64u + lid.x;
     if (cid >= totalClusters) { return item; }
     item.valid = true;
     item.cid = cid;
