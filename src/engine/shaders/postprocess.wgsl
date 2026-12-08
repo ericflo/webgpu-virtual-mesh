@@ -12,7 +12,6 @@ struct PostParams {
   volInvHalfSize: vec2<f32>,
   volStrength: f32,
   pad0: f32,
-  volBeamColor: vec4<f32>, // xyz = beamColor * volStrength (pre-multiplied for scalar r16float volTex!)
 };
 
 @group(0) @binding(0) var<uniform> params: PostParams;
@@ -44,10 +43,10 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
   let c1 = textureSampleLevel(srcTex, linSampler, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb;
   let c2 = textureSampleLevel(srcTex, linSampler, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb;
   let c3 = textureSampleLevel(srcTex, linSampler, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb;
-  // Clamp extreme fireflies so bloom stays silky smooth (folds scalar r16float volumetric beams with 0 extra RMW pass!)
+  // Clamp extreme fireflies so bloom stays silky smooth (folds half-res volumetric beams with 0 extra RMW pass!)
   var avg = (c0 + c1 + c2 + c3) * 0.25;
   if (params.volStrength > 0.0) {
-    avg += params.volBeamColor.xyz * textureSampleLevel(volTex, linSampler, in.uv, 0.0).r;
+    avg += textureSampleLevel(volTex, linSampler, in.uv, 0.0).rgb * params.volStrength;
   }
   avg = min(avg, vec3<f32>(12.0));
 
@@ -96,14 +95,14 @@ fn fs_tonemap_composite(in: VsOut) -> @location(0) vec4<f32> {
   let bloom = textureSampleLevel(bloomTex, linSampler, in.uv, 0.0).rgb;
   var vol = vec3<f32>(0.0);
   if (params.volStrength > 0.0) {
-    // 4-tap hardware-bilinear rotated tent upsample from 2 B/px scalar r16float volTex (2x-4x less DRAM!)
+    // 4-tap hardware-bilinear rotated tent upsample folded directly into tonemap (saves 19.4MB fullscreen RMW pass!)
     let vdx = params.volInvHalfSize.x * 0.72;
     let vdy = params.volInvHalfSize.y * 0.72;
-    let s0 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx,  vdy), 0.0).r;
-    let s1 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx,  vdy), 0.0).r;
-    let s2 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx, -vdy), 0.0).r;
-    let s3 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx, -vdy), 0.0).r;
-    vol = params.volBeamColor.xyz * ((s0 + s1 + s2 + s3) * 0.25);
+    let s0 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx,  vdy), 0.0).rgb;
+    let s1 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx,  vdy), 0.0).rgb;
+    let s2 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx, -vdy), 0.0).rgb;
+    let s3 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx, -vdy), 0.0).rgb;
+    vol = (s0 + s1 + s2 + s3) * (0.25 * params.volStrength);
   }
   var col = max(hdr.rgb, vec3<f32>(0.0)) + vol + bloom * params.bloomIntensity;
 

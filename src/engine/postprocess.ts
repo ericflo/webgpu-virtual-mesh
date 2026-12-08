@@ -1,6 +1,6 @@
 import postprocessWgsl from './shaders/postprocess.wgsl?raw';
 
-const POST_PARAM_BYTES = 64; // 16 floats exact (includes vec4 volBeamColor)
+const POST_PARAM_BYTES = 48; // 12 floats exact
 const POST_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced uniform buffer!
 
 interface PostTargets {
@@ -218,8 +218,7 @@ export class HdrPostProcessor {
     querySet: GPUQuerySet | null = null,
     tsBeginIdx = -1,
     tsEndIdx = -1,
-    volStrength = 0.0,
-    volBeamColor: readonly [number, number, number] = [1, 1, 1]
+    volStrength = 0.0
   ): void {
     const t = this.targets;
     if (!t) return;
@@ -227,9 +226,6 @@ export class HdrPostProcessor {
     const invHalfW = 1 / t.halfW;
     const invHalfH = 1 / t.halfH;
     const effVol = visMode === 0 ? volStrength : 0.0;
-    const vr = volBeamColor[0] * effVol;
-    const vg = volBeamColor[1] * effVol;
-    const vb = volBeamColor[2] * effVol;
 
     const f = this.allF32;
     const stride = POST_PARAM_STRIDE >>> 2;
@@ -258,10 +254,6 @@ export class HdrPostProcessor {
       f[o + 9] = invHalfH;
       f[o + 10] = vStr;
       f[o + 11] = 0;
-      f[o + 12] = vStr > 0 ? vr : 0;
-      f[o + 13] = vStr > 0 ? vg : 0;
-      f[o + 14] = vStr > 0 ? vb : 0;
-      f[o + 15] = 0;
     };
 
     fill(0, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, 0, 0, 0, effVol);

@@ -1259,7 +1259,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: volMod,
         entryPoint: 'fs_vol',
-        targets: [{ format: 'r16float' }],
+        targets: [{ format: this.hdrFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
@@ -2390,7 +2390,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const volHalfTex = this.device.createTexture({
       label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
-      format: 'r16float',
+      format: this.hdrFormat,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const volHalfView = volHalfTex.createView();
@@ -4332,8 +4332,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       recordTs ? querySet : null,
       12,
       13,
-      settings.visMode === 0 ? 1.0 : 0.0,
-      this.scene.volumetric.beamColor
+      settings.visMode === 0 ? 1.0 : 0.0
     );
     if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
 

@@ -118,7 +118,7 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
     wp += wStep;
   }
 
-  // Output scalar intensity into 2 B/px r16float target (post-process multiplies by uniform beamColor!)
-  let beamStrength = min(accum * dt * phase * vp.sunDirAndStrength.w, 1.15);
-  return vec4<f32>(beamStrength, 0.0, 0.0, 1.0);
+  let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w;
+  let beamCol = vp.beamColorAndParam.xyz * min(beamStrength, 1.15);
+  return vec4<f32>(beamCol, 1.0);
 }
