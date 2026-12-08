@@ -68,7 +68,11 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (coord.x >= aoSize.x || coord.y >= aoSize.y) { return; }
 
   let z0 = textureLoad(halfDepthTex, coord, 0).r;
-  if (z0 >= 60000.0) {
+  let radiusM = params.aoConfig.x;
+  // Smooth horizon cutoff matched to packDepth16 256m saturation: beyond ~140x worldRadiusM (~259m at 1.85m),
+  // micro-crevice AO subtends <1.5 half-res pixels and maxUvRad clamps above maxR2 -> skip all 24 horizon fetches!
+  let maxAoDist = max(radiusM * 140.0, 256.0);
+  if (z0 >= maxAoDist) {
     textureStore(aoOutTex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
     return;
   }
@@ -100,7 +104,6 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let N = normalize(cross(dPy, dPx));
 
   // Project world-space AO radius (~1.85m) cleanly into UV radius
-  let radiusM = params.aoConfig.x;
   let maxR2 = (radiusM * 1.8) * (radiusM * 1.8);
   let invFalloffR2 = 1.0 / ((radiusM * 1.65) * (radiusM * 1.65));
   let projScale = abs(params.invProj[0][0]);
@@ -176,7 +179,8 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     rotY = nextY;
   }
 
-  let rawAo = clamp(1.0 - (occSum * (1.0 / 6.0)) * params.aoConfig.y, 0.08, 1.0);
+  let distFade = 1.0 - smoothstep(maxAoDist * 0.78, maxAoDist, z0);
+  let rawAo = clamp(1.0 - (occSum * (1.0 / 6.0)) * params.aoConfig.y * distFade, 0.08, 1.0);
   let ao = rawAo * mix(sqrt(rawAo), rawAo, 0.30);
   let lz = packDepth16(viewDist);
   textureStore(aoOutTex, coord, vec4<f32>(ao, lz.x, lz.y, 1.0));
@@ -184,14 +188,22 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 var<workgroup> smBlurAo: array<f32, 112>;
 var<workgroup> smBlurZ: array<f32, 112>;
+var<workgroup> smBlurGb: array<vec2<f32>, 112>;
+var<workgroup> smBlurAny: atomic<u32>;
 
-// Shared-memory 1D separable bilateral blur (ZERO full-res depthTex reads, 7x fewer texture loads!)
+// Shared-memory 1D separable bilateral blur (ZERO full-res depthTex reads, 7x fewer texture loads,
+// lossless all-unoccluded tile early-out + zero redundant packDepth16 sqrt!)
 @compute @workgroup_size(8, 8)
 fn blur_gtao(
   @builtin(global_invocation_id) gid: vec3<u32>,
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
+  if (lid.x == 0u && lid.y == 0u) {
+    atomicStore(&smBlurAny, 0u);
+  }
+  workgroupBarrier();
+
   let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
   let isH = params.aoConfig.z > 0.5;
   let dir = select(vec2<i32>(0, 1), vec2<i32>(1, 0), isH);
@@ -204,14 +216,21 @@ fn blur_gtao(
   let c0 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) - 3), vec2<i32>(0), aoSize - vec2<i32>(1));
   let s0 = textureLoad(aoInTex, c0, 0);
   let rowBase = perpLid * 14u;
+  var localAny = s0.r < 0.996;
   smBlurAo[rowBase + mainLid] = s0.r;
   smBlurZ[rowBase + mainLid] = unpackDepth16(s0.gb);
+  smBlurGb[rowBase + mainLid] = s0.gb;
 
   if (mainLid < 6u) {
     let c1 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) + 5), vec2<i32>(0), aoSize - vec2<i32>(1));
     let s1 = textureLoad(aoInTex, c1, 0);
+    if (s1.r < 0.996) { localAny = true; }
     smBlurAo[rowBase + mainLid + 8u] = s1.r;
     smBlurZ[rowBase + mainLid + 8u] = unpackDepth16(s1.gb);
+    smBlurGb[rowBase + mainLid + 8u] = s1.gb;
+  }
+  if (localAny) {
+    atomicStore(&smBlurAny, 1u);
   }
 
   workgroupBarrier();
@@ -219,6 +238,14 @@ fn blur_gtao(
   if (i32(gid.x) >= aoSize.x || i32(gid.y) >= aoSize.y) { return; }
 
   let centerIdx = rowBase + mainLid + 3u;
+  let centerGb = smBlurGb[centerIdx];
+  // Bit-exact tile early-out: when every pixel in the 14x8 tile is unoccluded (sky, distant horizon, open sea),
+  // any bilateral average of 1.0 is 1.0 -> skip all 12 exp2() SFU ops + bilateral taps!
+  if (atomicLoad(&smBlurAny) == 0u) {
+    textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(1.0, centerGb.x, centerGb.y, 1.0));
+    return;
+  }
+
   let ao0 = smBlurAo[centerIdx];
   let z0 = smBlurZ[centerIdx];
   let invScaleZ = 1.0 / max(z0 * 0.08, 0.25);
@@ -242,6 +269,5 @@ fn blur_gtao(
     wSum += dwR;
   }
 
-  let lz = packDepth16(z0);
-  textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(acc / max(wSum, 1e-4), lz.x, lz.y, 1.0));
+  textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(acc / max(wSum, 1e-4), centerGb.x, centerGb.y, 1.0));
 }

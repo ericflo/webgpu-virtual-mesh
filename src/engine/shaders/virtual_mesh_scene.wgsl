@@ -2104,7 +2104,7 @@ fn fs_scene_floor(in: FloorOut) -> @location(0) vec4<f32> {
 
 struct SkyOut {
   @builtin(position) pos: vec4<f32>,
-  @location(0) ndc: vec2<f32>,
+  @location(0) rayDir: vec3<f32>,
 };
 
 @vertex
@@ -2113,15 +2113,15 @@ fn vs_scene_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
   let x = f32((vid << 1u) & 2u) * 2.0 - 1.0;
   let y = f32(vid & 2u) * 2.0 - 1.0;
   out.pos = vec4<f32>(x, y, 1.0, 1.0);
-  out.ndc = vec2<f32>(x, y);
+  // Exact affine perspective unprojection at constant z_ndc = 1.0 (eliminates 2 mat4*vec4 + 2 divs per sky pixel!)
+  let pFar = clight.invViewProj * vec4<f32>(x, y, 1.0, 1.0);
+  out.rayDir = (pFar.xyz / pFar.w) - clight.camPosAndTime.xyz;
   return out;
 }
 
 @fragment
 fn fs_scene_sky(in: SkyOut) -> @location(0) vec4<f32> {
-  let pNear = clight.invViewProj * vec4<f32>(in.ndc, 0.0, 1.0);
-  let pFar  = clight.invViewProj * vec4<f32>(in.ndc, 1.0, 1.0);
-  let dir = normalize((pFar.xyz / pFar.w) - (pNear.xyz / pNear.w));
+  let dir = normalize(in.rayDir);
   let sunDir = clight.sunDirAndShadow.xyz;
   let skyLin = evalSceneSky(dir, sunDir, clight.camPosAndTime.w);
   if (clight.viewportAndVis.z > 0.5) {
