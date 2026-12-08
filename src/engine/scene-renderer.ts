@@ -97,6 +97,7 @@ interface SceneAssetGroup {
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceCpuData: Float32Array<ArrayBuffer>;
   localCenter: [number, number, number];
+  localHalfExt: [number, number, number];
   localRad: number;
   localParentRad: number;
   instanceWorldSpheres: Float32Array;
@@ -1465,7 +1466,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lcx = 0.5 * (aMin[0] + aMax[0]);
         const lcy = 0.5 * (aMin[1] + aMax[1]);
         const lcz = 0.5 * (aMin[2] + aMax[2]);
-        const lRad = 0.5 * Math.hypot(aMax[0] - aMin[0], aMax[1] - aMin[1], aMax[2] - aMin[2]);
+        const lhx = 0.5 * (aMax[0] - aMin[0]);
+        const lhy = 0.5 * (aMax[1] - aMin[1]);
+        const lhz = 0.5 * (aMax[2] - aMin[2]);
+        const lRad = Math.hypot(lhx, lhy, lhz);
         for (let i = 0; i < list.length; i++) {
           const it = list[i];
           const m = buildInstanceMat4(it.pos, it.rot, it.scale);
@@ -1481,6 +1485,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           const wcx = m[0] * lcx + m[4] * lcy + m[8] * lcz + m[12];
           const wcy = m[1] * lcx + m[5] * lcy + m[9] * lcz + m[13];
           const wcz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
+          // Exact conservative transformed AABB bounding sphere radius (orthogonal rotation preserves norm!):
+          // Identical to lRad*maxScale for uniform scales, up to 63% tighter for stretched spires & shelves!
+          const worldRad = Math.hypot(lhx * absSx, lhy * absSy, lhz * absSz) * 1.04;
           const off = i * 40;
           instF32.set(m, off);
           instF32.set(nm, off + 16);
@@ -1491,7 +1498,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           instF32[off + 36] = wcx;
           instF32[off + 37] = wcy;
           instF32[off + 38] = wcz;
-          instF32[off + 39] = lRad * maxScale * 1.04;
+          instF32[off + 39] = worldRad;
         }
         const instancesBuf = this.device.createBuffer({
           label: `vgm-scene-inst-${spec.id}`,
@@ -1689,6 +1696,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           lookaheadVisWgU16,
           instanceCpuData: instF32,
           localCenter: [lcx, lcy, lcz],
+          localHalfExt: [lhx, lhy, lhz],
           localRad: lRad,
           localParentRad,
           instanceWorldSpheres,
@@ -2411,10 +2419,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const minScale = Math.min(absSx, absSy, absSz);
     const isUniformScale = maxScale > 1e-6 && maxScale - minScale <= maxScale * 1e-4 ? 1.0 : 0.0;
     const [lcx, lcy, lcz] = g.localCenter;
+    const [lhx, lhy, lhz] = g.localHalfExt;
     const wcx = m[0] * lcx + m[4] * lcy + m[8] * lcz + m[12];
     const wcy = m[1] * lcx + m[5] * lcy + m[9] * lcz + m[13];
     const wcz = m[2] * lcx + m[6] * lcy + m[10] * lcz + m[14];
-    const wRad = g.localRad * maxScale * 1.04;
+    const wRad = Math.hypot(lhx * absSx, lhy * absSy, lhz * absSz) * 1.04;
 
     const off = instanceIndex * 40;
     const cpu = g.instanceCpuData;

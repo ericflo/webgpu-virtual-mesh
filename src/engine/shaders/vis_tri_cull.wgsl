@@ -134,8 +134,12 @@ fn tri_cull_scene(
   let countCl = select(0u, endCl - startCl, endCl > startCl);
 
   let doTriHiz = (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
-  let vpW = tc.viewportW;
-  let vpH = tc.viewportH;
+  let halfVpW = tc.viewportW * 0.5;
+  let halfVpH = tc.viewportH * 0.5;
+  let biasX0 = halfVpW - 0.504;
+  let biasX1 = halfVpW - 0.496;
+  let biasY0 = halfVpH - 0.504;
+  let biasY1 = halfVpH - 0.496;
   let hizWF = f32(tc.hizW0);
   let hizHF = f32(tc.hizH0);
   let maxMipF = f32(tc.hizMaxMip);
@@ -229,26 +233,25 @@ fn tri_cull_scene(
             let maxNx = max(max(p0.x, p1.x), p2.x);
             let minNy = min(min(p0.y, p1.y), p2.y);
             let maxNy = max(max(p0.y, p1.y), p2.y);
-            let minNz = min(min(p0.z, p1.z), p2.z);
-            let maxNz = max(max(p0.z, p1.z), p2.z);
-            // 2. Exact clip-space frustum cull
-            if (maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 || maxNz < 0.0 || minNz > 1.0) {
+            // 2. Exact clip-space X/Y frustum + subpixel pixel-center coverage cull BEFORE computing Z bounds!
+            if (
+              maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 ||
+              ceil(minNx * halfVpW + biasX0) > floor(maxNx * halfVpW + biasX1) ||
+              ceil(biasY0 - maxNy * halfVpH) > floor(biasY1 - minNy * halfVpH)
+            ) {
               keep = false;
             } else {
-              // 3. Conservative subpixel pixel-center coverage test (1/256 px guard)
-              let uvX0 = minNx * 0.5 + 0.5;
-              let uvX1 = maxNx * 0.5 + 0.5;
-              let uvY0 = 0.5 - maxNy * 0.5;
-              let uvY1 = 0.5 - minNy * 0.5;
-              if (ceil(uvX0 * vpW - 0.504) > floor(uvX1 * vpW - 0.496) || ceil(uvY0 * vpH - 0.504) > floor(uvY1 * vpH - 0.496)) {
+              let minNz = min(min(p0.z, p1.z), p2.z);
+              let maxNz = max(max(p0.z, p1.z), p2.z);
+              if (maxNz < 0.0 || minNz > 1.0) {
                 keep = false;
               } else if (doTriHiz) {
                 // 4. Monotone 1-tap early-out + mip-0 fast-path conservative per-triangle Hi-Z cull
                 // (visible front-surface micro-tris exit in 1 textureLoad & 0 log2 SFU ops!)
-                let uvMinX = clamp(uvX0, 0.0, 1.0);
-                let uvMaxX = clamp(uvX1, 0.0, 1.0);
-                let uvMinY = clamp(uvY0, 0.0, 1.0);
-                let uvMaxY = clamp(uvY1, 0.0, 1.0);
+                let uvMinX = clamp(minNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMaxX = clamp(maxNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMinY = clamp(0.5 - maxNy * 0.5, 0.0, 1.0);
+                let uvMaxY = clamp(0.5 - minNy * 0.5, 0.0, 1.0);
                 let rw = (uvMaxX - uvMinX) * hizWF;
                 let rh = (uvMaxY - uvMinY) * hizHF;
                 let maxDim = max(rw, rh);
