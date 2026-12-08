@@ -21,6 +21,8 @@ export interface SceneMainPassOverlayContext {
   pass: GPURenderPassEncoder;
   shadowMapView: GPUTextureView;
   shadowCmpSampler: GPUSampler;
+  /** Optional L2-hot 256x256 periodic C2 gradient-noise LUT (.r=val, .gb=grad, .a=2x octave, period=32). */
+  noiseLutView?: GPUTextureView;
   camera: OrbitCamera;
   shadowViewProj: Mat4;
   sunDir: Vec3;
@@ -40,6 +42,8 @@ export interface SceneHdrOverlayContext {
   depthView: GPUTextureView;
   shadowMapView: GPUTextureView;
   shadowCmpSampler: GPUSampler;
+  /** Optional L2-hot 256x256 periodic C2 gradient-noise LUT (.r=val, .gb=grad, .a=2x octave, period=32). */
+  noiseLutView?: GPUTextureView;
   camera: OrbitCamera;
   shadowViewProj: Mat4;
   sunDir: Vec3;
