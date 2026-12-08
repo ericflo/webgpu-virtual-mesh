@@ -199,55 +199,6 @@ fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: 
   return (worldErr * projScale) / dist;
 }
 
-// Exact conservative ellipsoid projection for non-uniformly scaled instances:
-// - Uses exact support radius along camera direction: dirRad = r * ||L^T * uDir||
-// - Bounds screen-perpendicular error scale via Frobenius trace: min(maxScale, sqrt(tr(L^T L) - ||L^T uDir||^2))
-// Both parentErrPx and ownErrPx evaluate the identical function -> 100% crack-free DAG cuts, up to 10x tighter on stretched cliffs/spires!
-fn projectErrorNonUniform(
-  localErr: f32,
-  localSphere: vec4<f32>,
-  model: mat4x4<f32>,
-  maxScale: f32,
-  camPos: vec3<f32>,
-  projScale: f32
-) -> f32 {
-  if (localErr < 0.0) { return 0.0; }
-  if (localErr > 1e20) { return 1e20; }
-  let wp = (model * vec4<f32>(localSphere.xyz, 1.0)).xyz;
-  let toCam = camPos - wp;
-  let dLen = length(toCam);
-  let m0 = model[0].xyz;
-  let m1 = model[1].xyz;
-  let m2 = model[2].xyz;
-  var dirRad = localSphere.w * maxScale;
-  var errScale = maxScale;
-  if (dLen > 1e-4) {
-    let uDir = toCam * (1.0 / dLen);
-    let ltU = vec3<f32>(dot(m0, uDir), dot(m1, uDir), dot(m2, uDir));
-    let ltU2 = dot(ltU, ltU);
-    dirRad = localSphere.w * sqrt(ltU2);
-    let sumS2 = dot(m0, m0) + dot(m1, m1) + dot(m2, m2);
-    errScale = min(maxScale, sqrt(max(sumS2 - ltU2, 0.0)));
-  }
-  let dist = max(dLen - dirRad, 0.08);
-  return (localErr * errScale * projScale) / dist;
-}
-
-fn ellipsoidInFrustumWorld(wp: vec3<f32>, r0: f32, model: mat4x4<f32>) -> bool {
-  let m0 = model[0].xyz;
-  let m1 = model[1].xyz;
-  let m2 = model[2].xyz;
-  for (var i = 0u; i < 6u; i = i + 1u) {
-    let p = u.frustumPlanes[i];
-    let ltP = vec3<f32>(dot(m0, p.xyz), dot(m1, p.xyz), dot(m2, p.xyz));
-    let rPlane = r0 * length(ltP);
-    if (dot(p.xyz, wp) + p.w < -rPlane) {
-      return false;
-    }
-  }
-  return true;
-}
-
 fn sphereInFrustumScaled(sphere: vec4<f32>, radiusScale: f32) -> bool {
   let r = sphere.w * radiusScale;
   for (var i = 0u; i < 6u; i = i + 1u) {
@@ -625,7 +576,8 @@ fn cull_warmup_requests(
       bitcast<f32>(clustersRaw[hotBase + 2u]),
       bitcast<f32>(clustersRaw[hotBase + 3u])
     );
-    parentErrPx = projectErrorNonUniform(parentErrRaw, ps, model, sc, cullCamPos, projScale);
+    let wPs = transformSphereMat(ps, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wPs, cullCamPos, projScale);
   }
   if (parentErrPx <= errorThreshold) {
     if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
@@ -656,7 +608,8 @@ fn cull_warmup_requests(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      ownErrPx = projectErrorNonUniform(ownErrRaw, ownSphere, model, sc, cullCamPos, projScale);
+      let wOwn = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwn, cullCamPos, projScale);
     }
   }
   let wantsFiner = (childGroupId != INVALID_GROUP) && ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(childGroupId)));
@@ -671,15 +624,7 @@ fn cull_warmup_requests(
     bitcast<f32>(clustersRaw[coldBase + 3u])
   );
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
-  if ((flags & 1u) != 0u) {
-    var inFrust = true;
-    if (isUniformScale) {
-      inFrust = sphereInFrustum(wCullSphere);
-    } else {
-      inFrust = ellipsoidInFrustumWorld(wCullSphere.xyz, cullSphere.w, model);
-    }
-    if (!inFrust) { return; }
-  }
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
   let normalConePacked = clustersRaw[coldBase + 9u];
   if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, instIdx, model[3].xyz, cullCamPos)) { return; }
   if (isOccludedByHiZEx(wCullSphere, true)) { return; }
@@ -762,7 +707,8 @@ fn cull_lookahead_requests(
       bitcast<f32>(clustersRaw[hotBase + 2u]),
       bitcast<f32>(clustersRaw[hotBase + 3u])
     );
-    parentErrPx = projectErrorNonUniform(parentErrRaw, ps, model, sc, lookPos, projScale);
+    let wPs = transformSphereMat(ps, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wPs, lookPos, projScale);
   }
   if (parentErrPx <= effThresh) { return; }
 
@@ -791,7 +737,8 @@ fn cull_lookahead_requests(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      ownErrPx = projectErrorNonUniform(ownErrRaw, ownSphere, model, sc, lookPos, projScale);
+      let wOwn = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwn, lookPos, projScale);
     }
   }
 
@@ -891,7 +838,8 @@ fn cull_scene(
       bitcast<f32>(clustersRaw[hotBase + 2u]),
       bitcast<f32>(clustersRaw[hotBase + 3u])
     );
-    parentErrPx = projectErrorNonUniform(parentErrRaw, parentSphere, model, sc, cullCamPos, projScale);
+    let wParentSphere = transformSphereMat(parentSphere, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
   }
   if (parentErrPx <= errorThreshold) {
     if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
@@ -933,7 +881,8 @@ fn cull_scene(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      ownErrPx = projectErrorNonUniform(ownErrRaw, ownSphere, model, sc, cullCamPos, projScale);
+      let wOwnSphere = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
     }
   }
   let wantsFiner =
@@ -959,17 +908,9 @@ fn cull_scene(
   );
   let recordStats = isReady && !isShadow && ((flags & 128u) != 0u);
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
-  if ((flags & 1u) != 0u) {
-    var inFrust = true;
-    if (isUniformScale) {
-      inFrust = sphereInFrustum(wCullSphere);
-    } else {
-      inFrust = ellipsoidInFrustumWorld(wCullSphere.xyz, cullSphere.w, model);
-    }
-    if (!inFrust) {
-      if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].frustumCulled, 1u); }
-      return;
-    }
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
+    if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].frustumCulled, 1u); }
+    return;
   }
   let normalConePacked = clustersRaw[coldBase + 9u];
   if (!isShadow && (flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, instIdx, model[3].xyz, cullCamPos)) {
@@ -1159,7 +1100,8 @@ fn cull_scene_phase2(
       bitcast<f32>(clustersRaw[hotBase + 2u]),
       bitcast<f32>(clustersRaw[hotBase + 3u])
     );
-    parentErrPx = projectErrorNonUniform(parentErrRaw, ps, model, sc, cullCamPos, projScale);
+    let wPs = transformSphereMat(ps, model, sc);
+    parentErrPx = projectError(parentErrRaw * sc, wPs, cullCamPos, projScale);
   }
   if (parentErrPx <= errorThreshold) {
     if (!hasBypass || !isForceRefine(ownGroupId)) { return; }
@@ -1190,7 +1132,8 @@ fn cull_scene_phase2(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      ownErrPx = projectErrorNonUniform(ownErrRaw, ownSphere, model, sc, cullCamPos, projScale);
+      let wOwn = transformSphereMat(ownSphere, model, sc);
+      ownErrPx = projectError(ownErrRaw * sc, wOwn, cullCamPos, projScale);
     }
   }
   let wantsFiner =
@@ -1214,15 +1157,7 @@ fn cull_scene_phase2(
     bitcast<f32>(clustersRaw[coldBase + 3u])
   );
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
-  if ((flags & 1u) != 0u) {
-    var inFrust = true;
-    if (isUniformScale) {
-      inFrust = sphereInFrustum(wCullSphere);
-    } else {
-      inFrust = ellipsoidInFrustumWorld(wCullSphere.xyz, cullSphere.w, model);
-    }
-    if (!inFrust) { return; }
-  }
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
   let normalConePacked = clustersRaw[coldBase + 9u];
   if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, instIdx, model[3].xyz, cullCamPos)) { return; }
 
