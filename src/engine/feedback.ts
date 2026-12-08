@@ -202,7 +202,9 @@ export interface CoalescedGroupSource {
   statsBuffer: GPUBuffer;
   statsSrcOffset: number;
   groupRequestBuffer: GPUBuffer;
+  groupReqSrcOffset?: number;
   pageLastUsedBuffer: GPUBuffer;
+  pageUseSrcOffset?: number;
 }
 
 interface CoalescedGroupSlice {
@@ -314,8 +316,8 @@ export class CoalescedFeedbackRing {
       const sl = this.slices[i];
       const src = sources[i];
       encoder.copyBufferToBuffer(src.statsBuffer, src.statsSrcOffset, slot.buffer, sl.statsOffset, 32);
-      encoder.copyBufferToBuffer(src.groupRequestBuffer, 0, slot.buffer, sl.reqOffset, sl.reqBytes);
-      encoder.copyBufferToBuffer(src.pageLastUsedBuffer, 0, slot.buffer, sl.useOffset, sl.useBytes);
+      encoder.copyBufferToBuffer(src.groupRequestBuffer, src.groupReqSrcOffset ?? 0, slot.buffer, sl.reqOffset, sl.reqBytes);
+      encoder.copyBufferToBuffer(src.pageLastUsedBuffer, src.pageUseSrcOffset ?? 0, slot.buffer, sl.useOffset, sl.useBytes);
     }
     return slotIdx;
   }

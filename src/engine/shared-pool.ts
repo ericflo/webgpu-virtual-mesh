@@ -32,6 +32,11 @@ interface ResidentEntry {
  *    ALL assets with neighbor coalescing for zero external fragmentation.
  *  - Shared frame reservation eliminates multi-asset double-booking and dropped pages.
  */
+export interface UnifiedPageTableBacking {
+  buffer: GPUBuffer;
+  wordOffset: number;
+}
+
 export class SharedGpuPageArena {
   readonly device: GPUDevice;
   readonly totalBlocks: number;
@@ -215,8 +220,8 @@ export class SharedGpuPageArena {
     return this.flushAllDirtyTables(uploadLoadFrames);
   }
 
-  createSlice(meta: VgmMetadata): SharedGpuPagePoolSlice {
-    const slice = new SharedGpuPagePoolSlice(this, meta);
+  createSlice(meta: VgmMetadata, ptBacking?: UnifiedPageTableBacking): SharedGpuPagePoolSlice {
+    const slice = new SharedGpuPagePoolSlice(this, meta, ptBacking);
     this.slices.push(slice);
     return slice;
   }
@@ -1547,6 +1552,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   readonly pagePoolBuffer: GPUBuffer;
   readonly pageTableBuffer: GPUBuffer;
+  readonly pageTableWordOffset: number;
+  readonly pageTableByteSize: number;
+  private readonly ownsPageTableBuffer: boolean;
   readonly pageLoadFramesBuffer: GPUBuffer;
 
   readonly pageToEntry: Array<ResidentEntry | null>;
@@ -1588,7 +1596,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   private dirtyLoadMax = -1;
   private newlyInstalledPagesScratch: number[] = [];
 
-  constructor(arena: SharedGpuPageArena, meta: VgmMetadata) {
+  constructor(arena: SharedGpuPageArena, meta: VgmMetadata, ptBacking?: UnifiedPageTableBacking) {
     this.arena = arena;
     this.device = arena.device;
     this.meta = meta;
@@ -1638,18 +1646,31 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.pageReadyChildren = this.dag.pageReadyChildren;
     this.groupPageIds = this.dag.groupPageIds;
 
-    this.pageTableBuffer = this.device.createBuffer({
-      label: `vgm-shared-pt-${meta.assetId}`,
-      size: combinedTableWords * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    this.pageTableByteSize = combinedTableWords * 4;
+    if (ptBacking) {
+      this.pageTableBuffer = ptBacking.buffer;
+      this.pageTableWordOffset = ptBacking.wordOffset;
+      this.ownsPageTableBuffer = false;
+    } else {
+      this.pageTableBuffer = this.device.createBuffer({
+        label: `vgm-shared-pt-${meta.assetId}`,
+        size: this.pageTableByteSize,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.pageTableWordOffset = 0;
+      this.ownsPageTableBuffer = true;
+    }
     this.pageLoadFramesBuffer = this.device.createBuffer({
       label: `vgm-shared-plf-${meta.assetId}`,
       size: Math.max(4, totalPages * 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
+    this.device.queue.writeBuffer(
+      this.pageTableBuffer,
+      this.pageTableWordOffset * 4,
+      this.pageTableCombinedCpu.buffer as ArrayBuffer
+    );
 
     // Pin & install root page(s) immediately
     const rootBatch: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
@@ -1921,7 +1942,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       const countW = this.dirtyTableMaxWord - startW + 1;
       this.device.queue.writeBuffer(
         this.pageTableBuffer,
-        startW * 4,
+        (this.pageTableWordOffset + startW) * 4,
         this.pageTableCombinedCpu.buffer as ArrayBuffer,
         startW * 4,
         countW * 4
@@ -1981,7 +2002,11 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.dirtyTableMaxWord = -1;
     this.dirtyLoadMin = 0x7fffffff;
     this.dirtyLoadMax = -1;
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
+    this.device.queue.writeBuffer(
+      this.pageTableBuffer,
+      this.pageTableWordOffset * 4,
+      this.pageTableCombinedCpu.buffer as ArrayBuffer
+    );
   }
 
   getStats() {
@@ -1997,7 +2022,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   destroySliceBuffers(): void {
-    this.pageTableBuffer.destroy();
+    if (this.ownsPageTableBuffer) {
+      this.pageTableBuffer.destroy();
+    }
     this.pageLoadFramesBuffer.destroy();
   }
 

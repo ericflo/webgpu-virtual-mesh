@@ -5,6 +5,7 @@ import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
 import visTriCullWgsl from './shaders/vis_tri_cull.wgsl?raw';
 import sceneResetAllWgsl from './shaders/scene_reset_all.wgsl?raw';
+import sceneCullAllWgsl from './shaders/scene_cull_all.wgsl?raw';
 import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
 
 import {
@@ -60,6 +61,12 @@ const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (
 const MAX_VIS_ASSET_GROUPS = 63; // 6-bit VisBuffer groupIdPlus1 (1..63; 0 reserved for sky/background)
 const VIS_TILE_GROUP_SLOTS = 64; // 64-lane parallel tile classifier table size
 const TARGET_MAX_GLOBAL_SURV_TRIS = 8_388_608; // up to 64 MB surviving triangle list (zero overflow on 4K/HiDPI transitions!)
+const CULL_WORK_CHUNK_WGS = 16_384; // 65,536 B / 4 B: exact WebGPU 1.0 Core maxUniformBufferBindingSize chunk!
+const CULL_WORK_CHUNK_BYTES = CULL_WORK_CHUNK_WGS * 4;
+const CULL_WORK_MAIN_CHUNKS = 4; // up to 65,536 packed main-cull workgroups (4.19M cluster-instance evals)
+const CULL_WORK_LOOK_CHUNKS = 2; // up to 32,768 packed lookahead-cull workgroups
+const MAX_MAIN_CULL_WGS = CULL_WORK_MAIN_CHUNKS * CULL_WORK_CHUNK_WGS;
+const MAX_LOOK_CULL_WGS = CULL_WORK_LOOK_CHUNKS * CULL_WORK_CHUNK_WGS;
 
 interface SceneAssetGroup {
   groupIndex: number;
@@ -72,7 +79,13 @@ interface SceneAssetGroup {
   feedback: { getLatest: () => FeedbackSnapshot | null };
   instanceCount: number;
   maxVisible: number;
-  clusterMetaBuf: GPUBuffer;
+  clusterMetaWordOffset: number;
+  clusterMetaByteSize: number;
+  pageTableWordOffset: number;
+  groupReqWordOffset: number;
+  groupReqByteSize: number;
+  pageUseWordOffset: number;
+  pageUseByteSize: number;
   // Main camera culling & rendering buffers (views into coalesced allInstUniformBuf!)
   mainUniformOffset: number;
   mainUniformF32: Float32Array;
@@ -93,6 +106,7 @@ interface SceneAssetGroup {
   lookaheadUniformU32: Uint32Array;
   lookaheadVisInstU16: Uint16Array;
   lookaheadVisWgU16: Uint16Array;
+  lookaheadUseCompact: boolean;
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceCpuData: Float32Array<ArrayBuffer>;
   localCenter: [number, number, number];
@@ -109,9 +123,6 @@ interface SceneAssetGroup {
   maxWgForLod: Uint32Array;
   shadowBucketOffsets: number[];
   totalClusterWgX: number;
-  // GPU feedback buffers (written only by Main camera cull pass)
-  groupReqBuf: GPUBuffer;
-  pageUseBuf: GPUBuffer;
   // Shared deduplicated textures
   diffTex: GPUTexture;
   norTex: GPUTexture; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
@@ -371,6 +382,15 @@ export class VirtualMeshSceneRenderer {
   private allMainCtrlBuf: GPUBuffer | null = null;
   private allShadowCtrlBuf: GPUBuffer | null = null;
   private sceneAllInstancesBuf: GPUBuffer | null = null;
+  private sceneAllClusterMetaBuf: GPUBuffer | null = null;
+  private sceneAllPageTableBuf: GPUBuffer | null = null;
+  private sceneAllFeedbackBuf: GPUBuffer | null = null;
+  private totalFeedbackReqBytes = 0;
+  private cullWorkBuf: GPUBuffer | null = null;
+  private mainCullWorkU32 = new Uint32Array(MAX_MAIN_CULL_WGS);
+  private lookCullWorkU32 = new Uint32Array(MAX_LOOK_CULL_WGS);
+  private mainFallbackGroupsScratch: SceneAssetGroup[] = [];
+  private lookFallbackGroupsScratch: SceneAssetGroup[] = [];
   private sceneVisibleBuf: GPUBuffer | null = null;
   private sceneInstMvpBuf: GPUBuffer | null = null;
   private sceneShadowInstMvpBuf: GPUBuffer | null = null;
@@ -378,6 +398,8 @@ export class VirtualMeshSceneRenderer {
   private triCullDispatchBuf: GPUBuffer | null = null;
   private mainResetAllBG: GPUBindGroup | null = null;
   private shadowResetAllBG: GPUBindGroup | null = null;
+  private mainCullAllBGs: GPUBindGroup[] = [];
+  private lookCullAllBGs: GPUBindGroup[] = [];
   private prepareTriCullBG: GPUBindGroup | null = null;
   private triCullBGs: [GPUBindGroup, GPUBindGroup] | null = null;
   private visDrawBG: GPUBindGroup | null = null;
@@ -416,6 +438,7 @@ export class VirtualMeshSceneRenderer {
 
   // Bind Group Layouts
   private resetAllBGL!: GPUBindGroupLayout;
+  private cullAllBGL!: GPUBindGroupLayout;
   private computeBGL!: GPUBindGroupLayout;
   private computeHizBGL!: GPUBindGroupLayout;
   private prepareTriCullBGL!: GPUBindGroupLayout;
@@ -440,6 +463,9 @@ export class VirtualMeshSceneRenderer {
   // Pipelines
   private resetAllPipeline!: GPUComputePipeline;
   private resetPhase2AllPipeline!: GPUComputePipeline;
+  private cullAllPipeline!: GPUComputePipeline;
+  private cullLookaheadAllPipeline!: GPUComputePipeline;
+  private cullPhase2AllPipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
@@ -480,8 +506,6 @@ export class VirtualMeshSceneRenderer {
   private lookVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private lookMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private groupInFrustumScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
-  private prevMainResetDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
-  private groupReqDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
   private lastShadowVP = new Float32Array(16);
   private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
   private lastShadowHalfExt = 0;
@@ -571,6 +595,10 @@ export class VirtualMeshSceneRenderer {
     const resetAllMod = device.createShaderModule({
       label: 'vgm-scene-reset-all-shader',
       code: sceneResetAllWgsl,
+    });
+    const cullAllMod = device.createShaderModule({
+      label: 'vgm-scene-cull-all-shader',
+      code: sceneCullAllWgsl,
     });
 
     this.matSampler = device.createSampler({
@@ -744,6 +772,21 @@ export class VirtualMeshSceneRenderer {
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+      ],
+    });
+
+    this.cullAllBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-cull-all-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -942,6 +985,9 @@ export class VirtualMeshSceneRenderer {
     const resetAllLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.resetAllBGL, this.computeHizBGL],
     });
+    const cullAllLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.cullAllBGL, this.computeHizBGL],
+    });
     const computeLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
     });
@@ -954,6 +1000,21 @@ export class VirtualMeshSceneRenderer {
       label: 'vgm-scene-reset-phase2-all',
       layout: resetAllLayout,
       compute: { module: resetAllMod, entryPoint: 'reset_scene_phase2_all' },
+    });
+    this.cullAllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-all',
+      layout: cullAllLayout,
+      compute: { module: cullAllMod, entryPoint: 'cull_scene_all' },
+    });
+    this.cullLookaheadAllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-lookahead-all',
+      layout: cullAllLayout,
+      compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
+    });
+    this.cullPhase2AllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-phase2-all',
+      layout: cullAllLayout,
+      compute: { module: cullAllMod, entryPoint: 'cull_scene_phase2_all' },
     });
     this.cullPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull',
@@ -1391,11 +1452,44 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let totalSceneInstances = 0;
     const groupInstOffsets: number[] = [];
-    for (const { spec } of validMetas) {
+    const align64 = (w: number) => (w + 63) & ~63;
+    let totalClusterMetaWords = 0;
+    let totalPageTableWords = 0;
+    let totalFeedbackReqWords = 0;
+    const cmWordOffsets: number[] = [];
+    const cmByteSizes: number[] = [];
+    const ptWordOffsets: number[] = [];
+    const reqWordOffsets: number[] = [];
+    const reqByteSizes: number[] = [];
+    for (const { spec, meta } of validMetas) {
       groupInstOffsets.push(totalSceneInstances);
       // Round stride to multiple of 8 instances: 8*160B=1280B (5*256B) & 8*64B=512B (2*256B)
       // guaranteeing exact 256-byte minStorageBufferOffsetAlignment for both instances and MVPs!
       totalSceneInstances += Math.max(8, (byAsset.get(spec.id)!.length + 7) & ~7);
+
+      cmWordOffsets.push(totalClusterMetaWords);
+      const cmWords = Math.max(1, meta.header.totalClusters * 20);
+      cmByteSizes.push(cmWords * 4);
+      totalClusterMetaWords = align64(totalClusterMetaWords + cmWords);
+
+      ptWordOffsets.push(totalPageTableWords);
+      const ptWords = meta.header.totalPages + Math.max(1, Math.ceil(meta.header.totalGroups / 16));
+      totalPageTableWords = align64(totalPageTableWords + ptWords);
+
+      reqWordOffsets.push(totalFeedbackReqWords);
+      const reqWords = Math.max(1, meta.header.totalGroups);
+      reqByteSizes.push(reqWords * 4);
+      totalFeedbackReqWords = align64(totalFeedbackReqWords + reqWords);
+    }
+    this.totalFeedbackReqBytes = totalFeedbackReqWords * 4;
+    let totalFeedbackWords = totalFeedbackReqWords;
+    const useWordOffsets: number[] = [];
+    const useByteSizes: number[] = [];
+    for (const { meta } of validMetas) {
+      useWordOffsets.push(totalFeedbackWords);
+      const useWords = Math.max(1, meta.header.totalPages);
+      useByteSizes.push(useWords * 4);
+      totalFeedbackWords = align64(totalFeedbackWords + useWords);
     }
 
     if (numGroups > MAX_VIS_ASSET_GROUPS) {
@@ -1420,6 +1514,27 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       label: 'vgm-scene-global-instances',
       size: allInstCpuF32.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const allClusterMetaU32 = new Uint32Array(Math.max(64, totalClusterMetaWords));
+    this.sceneAllClusterMetaBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-cluster-meta',
+      size: allClusterMetaU32.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.sceneAllPageTableBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-page-table',
+      size: Math.max(256, totalPageTableWords * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.sceneAllFeedbackBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-feedback',
+      size: Math.max(256, totalFeedbackWords * 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    this.cullWorkBuf = this.device.createBuffer({
+      label: 'vgm-scene-cull-work',
+      size: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS) * CULL_WORK_CHUNK_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.sceneVisibleBuf = this.device.createBuffer({
       label: 'vgm-scene-global-visible',
@@ -1450,55 +1565,57 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const loadedGroups = validMetas.map(({ spec, meta, vgsIndex }, groupIndex) => {
         const list = byAsset.get(spec.id)!;
         const globalInstOffset = groupInstOffsets[groupIndex];
-        const pool = arena.createSlice(meta);
+        const clusterMetaWordOffset = cmWordOffsets[groupIndex];
+        const clusterMetaByteSize = cmByteSizes[groupIndex];
+        const pageTableWordOffset = ptWordOffsets[groupIndex];
+        const groupReqWordOffset = reqWordOffsets[groupIndex];
+        const groupReqByteSize = reqByteSizes[groupIndex];
+        const pageUseWordOffset = useWordOffsets[groupIndex];
+        const pageUseByteSize = useByteSizes[groupIndex];
+        const pool = arena.createSlice(meta, {
+          buffer: this.sceneAllPageTableBuf!,
+          wordOffset: pageTableWordOffset,
+        });
         const streaming = new StreamingManager(meta, pool, list.length);
         streaming.vgsIndex = vgsIndex;
         this.streamCoord.register(spec.id, streaming);
 
-        // Repack 80B AoS ClusterMeta into 20B Hot (parentSphere + parentError) + 60B Cold
         // Hot/Cold split ClusterMeta: pack 24B hot (parentSphere.xyzw + parentError + lodAndGroup)
-        // followed by 56B cold (cullSphere..vertCountTriCnt) inside the SAME single storage buffer!
+        // followed by 56B cold (cullSphere..vertCountTriCnt) directly into unified sceneAllClusterMetaBuf!
         const totalClMeta = meta.header.totalClusters;
         const srcMetaU32 = new Uint32Array(
           meta.clusterMetaBytes.buffer,
           meta.clusterMetaBytes.byteOffset,
           totalClMeta * 20
         );
-        const splitMetaU32 = new Uint32Array(totalClMeta * 20);
-        const coldBaseOff = totalClMeta * 6;
+        const coldBaseOff = clusterMetaWordOffset + totalClMeta * 6;
         for (let ci = 0; ci < totalClMeta; ci++) {
           const s = ci * 20;
-          const h = ci * 6;
+          const h = clusterMetaWordOffset + ci * 6;
           const c = coldBaseOff + ci * 14;
           // Hot 24B: parentSphere (8..11), parentError (13), lodAndGroup (19)
-          splitMetaU32[h + 0] = srcMetaU32[s + 8];
-          splitMetaU32[h + 1] = srcMetaU32[s + 9];
-          splitMetaU32[h + 2] = srcMetaU32[s + 10];
-          splitMetaU32[h + 3] = srcMetaU32[s + 11];
-          splitMetaU32[h + 4] = srcMetaU32[s + 13];
-          splitMetaU32[h + 5] = srcMetaU32[s + 19];
+          allClusterMetaU32[h + 0] = srcMetaU32[s + 8];
+          allClusterMetaU32[h + 1] = srcMetaU32[s + 9];
+          allClusterMetaU32[h + 2] = srcMetaU32[s + 10];
+          allClusterMetaU32[h + 3] = srcMetaU32[s + 11];
+          allClusterMetaU32[h + 4] = srcMetaU32[s + 13];
+          allClusterMetaU32[h + 5] = srcMetaU32[s + 19];
           // Cold 56B: cullSphere (0..3), ownSphere (4..7), ownError (12), cone..vertCountTriCnt (14..18)
-          splitMetaU32[c + 0] = srcMetaU32[s + 0];
-          splitMetaU32[c + 1] = srcMetaU32[s + 1];
-          splitMetaU32[c + 2] = srcMetaU32[s + 2];
-          splitMetaU32[c + 3] = srcMetaU32[s + 3];
-          splitMetaU32[c + 4] = srcMetaU32[s + 4];
-          splitMetaU32[c + 5] = srcMetaU32[s + 5];
-          splitMetaU32[c + 6] = srcMetaU32[s + 6];
-          splitMetaU32[c + 7] = srcMetaU32[s + 7];
-          splitMetaU32[c + 8] = srcMetaU32[s + 12];
-          splitMetaU32[c + 9] = srcMetaU32[s + 14];
-          splitMetaU32[c + 10] = srcMetaU32[s + 15];
-          splitMetaU32[c + 11] = srcMetaU32[s + 16];
-          splitMetaU32[c + 12] = srcMetaU32[s + 17];
-          splitMetaU32[c + 13] = srcMetaU32[s + 18];
+          allClusterMetaU32[c + 0] = srcMetaU32[s + 0];
+          allClusterMetaU32[c + 1] = srcMetaU32[s + 1];
+          allClusterMetaU32[c + 2] = srcMetaU32[s + 2];
+          allClusterMetaU32[c + 3] = srcMetaU32[s + 3];
+          allClusterMetaU32[c + 4] = srcMetaU32[s + 4];
+          allClusterMetaU32[c + 5] = srcMetaU32[s + 5];
+          allClusterMetaU32[c + 6] = srcMetaU32[s + 6];
+          allClusterMetaU32[c + 7] = srcMetaU32[s + 7];
+          allClusterMetaU32[c + 8] = srcMetaU32[s + 12];
+          allClusterMetaU32[c + 9] = srcMetaU32[s + 14];
+          allClusterMetaU32[c + 10] = srcMetaU32[s + 15];
+          allClusterMetaU32[c + 11] = srcMetaU32[s + 16];
+          allClusterMetaU32[c + 12] = srcMetaU32[s + 17];
+          allClusterMetaU32[c + 13] = srcMetaU32[s + 18];
         }
-        const clusterMetaBuf = this.device.createBuffer({
-          label: `vgm-scene-cm-${spec.id}`,
-          size: splitMetaU32.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        this.device.queue.writeBuffer(clusterMetaBuf, 0, splitMetaU32);
 
         // Pack full 3D mat4 model + mat4 normal + vec4 meta + vec4 worldSphere (40 floats = 160 B / inst)
         const instF32 = new Float32Array(list.length * 40);
@@ -1672,21 +1789,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lookaheadVisInstU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 448, 128);
         const lookaheadVisWgU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 704, 128);
 
+        // Stamp immutable unified-buffer word offsets at byte +1088 (SceneInstUniformSlot.offsets)
+        // in all 3 slices so single-dispatch cull_scene_all / cull_lookahead_all / cull_scene_phase2_all
+        // index allClustersRaw, allPageTable, and allFeedback with 0 per-frame CPU writes!
+        const writeSlotOffsets = (slotByteOff: number) => {
+          const offU32 = new Uint32Array(allInstUniformArr, slotByteOff + INST_UNIFORM_BYTES, 4);
+          offU32[0] = clusterMetaWordOffset;
+          offU32[1] = pageTableWordOffset;
+          offU32[2] = groupReqWordOffset;
+          offU32[3] = pageUseWordOffset;
+        };
+        writeSlotOffsets(mainUniformOffset);
+        writeSlotOffsets(shadowUniformOffset);
+        writeSlotOffsets(lookaheadUniformOffset);
+
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
           size: maxVisible * 32,
           usage: GPUBufferUsage.STORAGE,
-        });
-
-        const groupReqBuf = this.device.createBuffer({
-          label: `vgm-scene-req-${spec.id}`,
-          size: Math.max(4, meta.header.totalGroups * 4),
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-        });
-        const pageUseBuf = this.device.createBuffer({
-          label: `vgm-scene-use-${spec.id}`,
-          size: Math.max(4, meta.header.totalPages * 4),
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
         });
 
         const diffTex = this.texCache.get(spec.diffUrl)!;
@@ -1705,7 +1825,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           feedback: { getLatest: () => this.feedbackRing?.getLatest(groupIndex) ?? null },
           instanceCount: list.length,
           maxVisible,
-          clusterMetaBuf,
+          clusterMetaWordOffset,
+          clusterMetaByteSize,
+          pageTableWordOffset,
+          groupReqWordOffset,
+          groupReqByteSize,
+          pageUseWordOffset,
+          pageUseByteSize,
           mainUniformOffset,
           mainUniformF32,
           mainUniformU32,
@@ -1723,6 +1849,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           lookaheadUniformU32,
           lookaheadVisInstU16,
           lookaheadVisWgU16,
+          lookaheadUseCompact: false,
           instanceCpuData: instF32,
           localCenter: [lcx, lcy, lcz],
           localHalfExt: [lhx, lhy, lhz],
@@ -1738,8 +1865,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           maxWgForLod,
           shadowBucketOffsets,
           totalClusterWgX,
-          groupReqBuf,
-          pageUseBuf,
           diffTex,
           norTex,
           mainComputeBG: null as unknown as GPUBindGroup,
@@ -1754,6 +1879,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
 
     if (this.destroyed) return;
+    this.device.queue.writeBuffer(this.sceneAllClusterMetaBuf!, 0, allClusterMetaU32);
     this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, 0, allInstCpuF32);
     this.groups = loadedGroups;
     this.groupByAssetId.clear();
@@ -1772,8 +1898,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.feedbackSources = loadedGroups.map((g) => ({
       statsBuffer: this.allMainCtrlBuf!,
       statsSrcOffset: CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES + 64,
-      groupRequestBuffer: g.groupReqBuf,
-      pageLastUsedBuffer: g.pageUseBuf,
+      groupRequestBuffer: this.sceneAllFeedbackBuf!,
+      groupReqSrcOffset: g.groupReqWordOffset * 4,
+      pageLastUsedBuffer: this.sceneAllFeedbackBuf!,
+      pageUseSrcOffset: g.pageUseWordOffset * 4,
     }));
 
     this.totalEffectiveSourceTris = 0;
@@ -1791,8 +1919,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.frameIndex = 0;
     this.shadowDirty = true;
     this.steadyStateBytesWindow = [];
-    this.prevMainResetDirtyScratch.fill(1);
-    this.groupReqDirtyScratch.fill(1);
   }
 
   private rebuildGlobalVisBindGroups(): void {
@@ -1800,6 +1926,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.groups.length === 0 ||
       !this.allInstUniformBuf ||
       !this.sceneAllInstancesBuf ||
+      !this.sceneAllClusterMetaBuf ||
+      !this.sceneAllPageTableBuf ||
+      !this.sceneAllFeedbackBuf ||
+      !this.cullWorkBuf ||
       !this.sceneVisibleBuf ||
       !this.sceneInstMvpBuf ||
       !this.sceneShadowInstMvpBuf ||
@@ -1810,6 +1940,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     ) {
       this.mainResetAllBG = null;
       this.shadowResetAllBG = null;
+      this.mainCullAllBGs = [];
+      this.lookCullAllBGs = [];
       this.visDrawBG = null;
       this.prepareTriCullBG = null;
       this.triCullBGs = null;
@@ -1837,6 +1969,60 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ],
     });
     const pagePoolBuffer = this.groups[0].pool.pagePoolBuffer;
+    this.mainCullAllBGs = [];
+    for (let c = 0; c < CULL_WORK_MAIN_CHUNKS; c++) {
+      this.mainCullAllBGs.push(
+        this.device.createBindGroup({
+          label: `vgm-scene-cull-all-main-bg-${c}`,
+          layout: this.cullAllBGL,
+          entries: [
+            {
+              binding: 0,
+              resource: {
+                buffer: this.cullWorkBuf,
+                offset: c * CULL_WORK_CHUNK_BYTES,
+                size: CULL_WORK_CHUNK_BYTES,
+              },
+            },
+            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: 0, size: sliceBytes } },
+            { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
+            { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
+            { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
+            { binding: 5, resource: { buffer: this.sceneVisibleBuf } },
+            { binding: 6, resource: { buffer: this.allMainCtrlBuf } },
+            { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
+            { binding: 8, resource: { buffer: pagePoolBuffer } },
+          ],
+        })
+      );
+    }
+    this.lookCullAllBGs = [];
+    for (let c = 0; c < CULL_WORK_LOOK_CHUNKS; c++) {
+      this.lookCullAllBGs.push(
+        this.device.createBindGroup({
+          label: `vgm-scene-cull-all-look-bg-${c}`,
+          layout: this.cullAllBGL,
+          entries: [
+            {
+              binding: 0,
+              resource: {
+                buffer: this.cullWorkBuf,
+                offset: (CULL_WORK_MAIN_CHUNKS + c) * CULL_WORK_CHUNK_BYTES,
+                size: CULL_WORK_CHUNK_BYTES,
+              },
+            },
+            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes * 2, size: sliceBytes } },
+            { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
+            { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
+            { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
+            { binding: 5, resource: { buffer: this.sceneVisibleBuf } },
+            { binding: 6, resource: { buffer: this.allMainCtrlBuf } },
+            { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
+            { binding: 8, resource: { buffer: pagePoolBuffer } },
+          ],
+        })
+      );
+    }
     this.visDrawBG = this.device.createBindGroup({
       label: 'vgm-scene-global-vis-draw-bg',
       layout: this.visDrawBGL,
@@ -1882,6 +2068,26 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
     const shadURes = { buffer: uBuf, offset: g.shadowUniformOffset, size: INST_UNIFORM_BYTES };
     const lookURes = { buffer: uBuf, offset: g.lookaheadUniformOffset, size: INST_UNIFORM_BYTES };
+    const cmRes = {
+      buffer: this.sceneAllClusterMetaBuf!,
+      offset: g.clusterMetaWordOffset * 4,
+      size: g.clusterMetaByteSize,
+    };
+    const ptRes = {
+      buffer: this.sceneAllPageTableBuf!,
+      offset: g.pageTableWordOffset * 4,
+      size: g.pool.pageTableByteSize,
+    };
+    const reqRes = {
+      buffer: this.sceneAllFeedbackBuf!,
+      offset: g.groupReqWordOffset * 4,
+      size: g.groupReqByteSize,
+    };
+    const useRes = {
+      buffer: this.sceneAllFeedbackBuf!,
+      offset: g.pageUseWordOffset * 4,
+      size: g.pageUseByteSize,
+    };
     const instRes = {
       buffer: this.sceneAllInstancesBuf!,
       offset: g.globalInstOffset * 160,
@@ -1892,13 +2098,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       layout: this.computeBGL,
       entries: [
         { binding: 0, resource: mainURes },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
-        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 1, resource: cmRes },
+        { binding: 2, resource: ptRes },
         { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
-        { binding: 6, resource: { buffer: g.groupReqBuf } },
-        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 6, resource: reqRes },
+        { binding: 7, resource: useRes },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
       ],
     });
@@ -1907,13 +2113,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       layout: this.computeBGL,
       entries: [
         { binding: 0, resource: shadURes },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
-        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 1, resource: cmRes },
+        { binding: 2, resource: ptRes },
         { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
-        { binding: 6, resource: { buffer: g.groupReqBuf } },
-        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 6, resource: reqRes },
+        { binding: 7, resource: useRes },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
       ],
     });
@@ -1922,13 +2128,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       layout: this.computeBGL,
       entries: [
         { binding: 0, resource: lookURes },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
-        { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
+        { binding: 1, resource: cmRes },
+        { binding: 2, resource: ptRes },
         { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
-        { binding: 6, resource: { buffer: g.groupReqBuf } },
-        { binding: 7, resource: { buffer: g.pageUseBuf } },
+        { binding: 6, resource: reqRes },
+        { binding: 7, resource: useRes },
         { binding: 8, resource: { buffer: g.pool.pagePoolBuffer } },
       ],
     });
@@ -1952,7 +2158,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       layout: this.assetRenderBGL,
       entries: [
         { binding: 0, resource: mainURes },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 1, resource: cmRes },
         { binding: 2, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
         { binding: 4, resource: instRes },
@@ -1968,7 +2174,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       layout: this.assetRenderBGL,
       entries: [
         { binding: 0, resource: shadURes },
-        { binding: 1, resource: { buffer: g.clusterMetaBuf } },
+        { binding: 1, resource: cmRes },
         { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
         { binding: 4, resource: instRes },
@@ -2342,7 +2548,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.sharedArena = arena;
     for (let i = 0; i < this.groups.length; i++) {
       const g = this.groups[i];
-      g.pool = arena.createSlice(g.meta);
+      g.pool = arena.createSlice(g.meta, {
+        buffer: this.sceneAllPageTableBuf!,
+        wordOffset: g.pageTableWordOffset,
+      });
       g.streaming = new StreamingManager(g.meta, g.pool, g.instanceCount);
       g.streaming.vgsIndex = g.vgsIndex;
       this.streamCoord.register(g.spec.id, g.streaming);
@@ -2623,8 +2832,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (visCount === 0 || maxWgX === 0) {
+      g.lookaheadUseCompact = false;
       return { visCount: 0, maxWgX: 0 };
     }
+    g.lookaheadUseCompact = useCompact === 1;
 
     f[40] = lx; f[41] = ly; f[42] = lz; f[43] = projScale;
     f[44] = lx; f[45] = ly; f[46] = lz; f[47] = effThreshPx;
@@ -3366,6 +3577,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const skipStaticCull = cullInputsStatic && this.stationaryCullSettled >= 2 && !willReadFeedback;
 
     let tsMask = 0;
+    let totalMainWgs = 0;
+    const mainFallbackGroups = this.mainFallbackGroupsScratch;
+    mainFallbackGroups.length = 0;
     if (!skipStaticCull) {
       this.lastCullSignature = cullSig;
       this.lastCullEvictions = curEvictions;
@@ -3383,8 +3597,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.lookVisCountsScratch = new Uint32Array(numGroups);
         this.lookMaxWgXScratch = new Uint32Array(numGroups);
         this.groupInFrustumScratch = new Uint8Array(numGroups);
-        this.prevMainResetDirtyScratch = new Uint8Array(numGroups).fill(1);
-        this.groupReqDirtyScratch = new Uint8Array(numGroups).fill(1);
       }
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
@@ -3524,18 +3736,95 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       uploadedBytes += TRI_CULL_PARAM_BYTES;
       this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
 
-      // Clear ONLY active or newly-exited group request buffers BEFORE culling (skips ~20-35 off-frustum clears/frame!)
-      const groupReqDirty = this.groupReqDirtyScratch;
-      for (let gi = 0; gi < numGroups; gi++) {
-        const reqActive = mainVisCounts[gi] > 0 || (runLookahead && lookVisCounts[gi] > 0);
-        if (reqActive || groupReqDirty[gi] !== 0) {
-          encoder.clearBuffer(this.groups[gi].groupReqBuf);
-          groupReqDirty[gi] = reqActive ? 1 : 0;
+      // Single-command clear across ALL asset group request regions (leaving pageLastUsed untouched!)
+      if (this.sceneAllFeedbackBuf && this.totalFeedbackReqBytes > 0) {
+        encoder.clearBuffer(this.sceneAllFeedbackBuf, 0, this.totalFeedbackReqBytes);
+      }
+
+      // Pack exact front-to-back per-instance workgroup list for single-dispatch cull_scene_all
+      // (zero empty 2D rectangular waves, zero inter-asset GPU barriers, O(1) L0-cached lookup!)
+      const mainWork = this.mainCullWorkU32;
+      for (let i = 0; i < sortedVisGroups.length; i++) {
+        const entry = sortedVisGroups[i];
+        if (!entry.inFrustum) continue;
+        const g = entry.g;
+        const gi = g.groupIndex;
+        const mvc = mainVisCounts[gi];
+        const mwg = mainMaxWgX[gi];
+        if (mvc === 0 || mwg === 0) continue;
+        if (!g.mainUseCompact) {
+          mainFallbackGroups.push(g);
+          continue;
+        }
+        const visWg = g.mainVisWgU16;
+        let groupWgs = 0;
+        for (let s = 0; s < mvc; s++) {
+          groupWgs += visWg[s] & 0x7fff;
+        }
+        if (totalMainWgs + groupWgs > MAX_MAIN_CULL_WGS) {
+          mainFallbackGroups.push(g);
+          continue;
+        }
+        const grpBits = (gi & 63) << 26;
+        for (let s = 0; s < mvc; s++) {
+          const wCount = visWg[s] & 0x7fff;
+          const baseBits = grpBits | ((s & 127) << 19);
+          for (let w = 0; w < wCount; w++) {
+            mainWork[totalMainWgs++] = baseBits | w;
+          }
+        }
+      }
+      if (totalMainWgs > 0 && this.cullWorkBuf) {
+        uploadedBytes += totalMainWgs * 4;
+        this.device.queue.writeBuffer(this.cullWorkBuf, 0, mainWork, 0, totalMainWgs);
+      }
+
+      let totalLookWgs = 0;
+      const lookFallbackGroups = this.lookFallbackGroupsScratch;
+      lookFallbackGroups.length = 0;
+      if (runLookahead && anyLookaheadVis) {
+        const lookWork = this.lookCullWorkU32;
+        for (let gi = 0; gi < numGroups; gi++) {
+          const lvc = lookVisCounts[gi];
+          const lwg = lookMaxWgX[gi];
+          if (lvc === 0 || lwg === 0) continue;
+          const g = this.groups[gi];
+          if (!g.lookaheadUseCompact) {
+            lookFallbackGroups.push(g);
+            continue;
+          }
+          const visWg = g.lookaheadVisWgU16;
+          let groupWgs = 0;
+          for (let s = 0; s < lvc; s++) {
+            groupWgs += visWg[s] & 0x7fff;
+          }
+          if (totalLookWgs + groupWgs > MAX_LOOK_CULL_WGS) {
+            lookFallbackGroups.push(g);
+            continue;
+          }
+          const grpBits = (gi & 63) << 26;
+          for (let s = 0; s < lvc; s++) {
+            const wCount = visWg[s] & 0x7fff;
+            const baseBits = grpBits | ((s & 127) << 19);
+            for (let w = 0; w < wCount; w++) {
+              lookWork[totalLookWgs++] = baseBits | w;
+            }
+          }
+        }
+        if (totalLookWgs > 0 && this.cullWorkBuf) {
+          uploadedBytes += totalLookWgs * 4;
+          this.device.queue.writeBuffer(
+            this.cullWorkBuf,
+            CULL_WORK_MAIN_CHUNKS * CULL_WORK_CHUNK_BYTES,
+            lookWork,
+            0,
+            totalLookWgs
+          );
         }
       }
 
       // =========================================================================
-      // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
+      // PASS 1: UNIFIED SINGLE-DISPATCH GPU MICRO-LOD CULLING (ZERO BARRIERS!)
       // =========================================================================
       const cullPass = encoder.beginComputePass({
         label: 'vgm-scene-cull-all',
@@ -3562,28 +3851,47 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
 
-      // Dispatch main-camera cull_scene in front-to-back asset order so near clusters land first in sceneVisibleBuf!
-      cullPass.setPipeline(this.cullPipeline);
-      for (let i = 0; i < sortedVisGroups.length; i++) {
-        const entry = sortedVisGroups[i];
-        if (!entry.inFrustum) continue;
-        const g = entry.g;
-        const mvc = mainVisCounts[g.groupIndex];
-        const mwg = mainMaxWgX[g.groupIndex];
-        if (mvc > 0 && mwg > 0) {
-          cullPass.setBindGroup(0, g.mainComputeBG);
-          cullPass.dispatchWorkgroups(mwg, mvc, 1);
+      // Unified single-dispatch main-camera culling in exact front-to-back order across ALL compact asset groups!
+      if (totalMainWgs > 0 && this.mainCullAllBGs.length > 0) {
+        cullPass.setPipeline(this.cullAllPipeline);
+        for (let offset = 0, c = 0; offset < totalMainWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
+          const count = Math.min(CULL_WORK_CHUNK_WGS, totalMainWgs - offset);
+          cullPass.setBindGroup(0, this.mainCullAllBGs[c]);
+          cullPass.dispatchWorkgroups(count);
         }
       }
-      // Optional GPU-driven spatial lookahead prefetch (runs inside the same compute pass on feedback frames only!)
+      if (mainFallbackGroups.length > 0) {
+        cullPass.setPipeline(this.cullPipeline);
+        for (let i = 0; i < mainFallbackGroups.length; i++) {
+          const g = mainFallbackGroups[i];
+          const mvc = mainVisCounts[g.groupIndex];
+          const mwg = mainMaxWgX[g.groupIndex];
+          if (mvc > 0 && mwg > 0) {
+            cullPass.setBindGroup(0, g.mainComputeBG);
+            cullPass.dispatchWorkgroups(mwg, mvc, 1);
+          }
+        }
+      }
+      // Optional GPU-driven spatial lookahead prefetch (unified single-dispatch on feedback frames only!)
       if (runLookahead && anyLookaheadVis) {
-        cullPass.setPipeline(this.cullLookaheadRequestsPipeline);
-        for (let gi = 0; gi < numGroups; gi++) {
-          const lvc = lookVisCounts[gi];
-          const lwg = lookMaxWgX[gi];
-          if (lvc > 0 && lwg > 0) {
-            cullPass.setBindGroup(0, this.groups[gi].lookaheadComputeBG);
-            cullPass.dispatchWorkgroups(lwg, lvc, 1);
+        if (totalLookWgs > 0 && this.lookCullAllBGs.length > 0) {
+          cullPass.setPipeline(this.cullLookaheadAllPipeline);
+          for (let offset = 0, c = 0; offset < totalLookWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
+            const count = Math.min(CULL_WORK_CHUNK_WGS, totalLookWgs - offset);
+            cullPass.setBindGroup(0, this.lookCullAllBGs[c]);
+            cullPass.dispatchWorkgroups(count);
+          }
+        }
+        if (lookFallbackGroups.length > 0) {
+          cullPass.setPipeline(this.cullLookaheadRequestsPipeline);
+          for (let i = 0; i < lookFallbackGroups.length; i++) {
+            const g = lookFallbackGroups[i];
+            const lvc = lookVisCounts[g.groupIndex];
+            const lwg = lookMaxWgX[g.groupIndex];
+            if (lvc > 0 && lwg > 0) {
+              cullPass.setBindGroup(0, g.lookaheadComputeBG);
+              cullPass.dispatchWorkgroups(lwg, lvc, 1);
+            }
           }
         }
       }
@@ -3723,7 +4031,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-cull-p2' });
       p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
-      const sortedVisGroups = this.visSortEntries;
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
       if (this.mainResetAllBG && this.groups.length > 0) {
@@ -3731,16 +4038,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         p2CullPass.setBindGroup(0, this.mainResetAllBG);
         p2CullPass.dispatchWorkgroups(this.groups.length);
       }
-      p2CullPass.setPipeline(this.cullPhase2Pipeline);
-      for (let i = 0; i < sortedVisGroups.length; i++) {
-        const entry = sortedVisGroups[i];
-        if (!entry.inFrustum) continue;
-        const g = entry.g;
-        const mvc = mainVisCounts[g.groupIndex];
-        const mwg = mainMaxWgX[g.groupIndex];
-        if (mvc > 0 && mwg > 0) {
-          p2CullPass.setBindGroup(0, g.mainComputeBG);
-          p2CullPass.dispatchWorkgroups(mwg, mvc, 1);
+      if (totalMainWgs > 0 && this.mainCullAllBGs.length > 0) {
+        p2CullPass.setPipeline(this.cullPhase2AllPipeline);
+        for (let offset = 0, c = 0; offset < totalMainWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
+          const count = Math.min(CULL_WORK_CHUNK_WGS, totalMainWgs - offset);
+          p2CullPass.setBindGroup(0, this.mainCullAllBGs[c]);
+          p2CullPass.dispatchWorkgroups(count);
+        }
+      }
+      if (mainFallbackGroups.length > 0) {
+        p2CullPass.setPipeline(this.cullPhase2Pipeline);
+        for (let i = 0; i < mainFallbackGroups.length; i++) {
+          const g = mainFallbackGroups[i];
+          const mvc = mainVisCounts[g.groupIndex];
+          const mwg = mainMaxWgX[g.groupIndex];
+          if (mvc > 0 && mwg > 0) {
+            p2CullPass.setBindGroup(0, g.mainComputeBG);
+            p2CullPass.dispatchWorkgroups(mwg, mvc, 1);
+          }
         }
       }
       if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
@@ -4312,6 +4627,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.allShadowCtrlBuf = null;
     this.sceneAllInstancesBuf?.destroy();
     this.sceneAllInstancesBuf = null;
+    this.sceneAllClusterMetaBuf?.destroy();
+    this.sceneAllClusterMetaBuf = null;
+    this.sceneAllPageTableBuf?.destroy();
+    this.sceneAllPageTableBuf = null;
+    this.sceneAllFeedbackBuf?.destroy();
+    this.sceneAllFeedbackBuf = null;
+    this.totalFeedbackReqBytes = 0;
+    this.cullWorkBuf?.destroy();
+    this.cullWorkBuf = null;
     this.sceneVisibleBuf?.destroy();
     this.sceneVisibleBuf = null;
     this.sceneInstMvpBuf?.destroy();
@@ -4324,15 +4648,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.triCullDispatchBuf = null;
     this.mainResetAllBG = null;
     this.shadowResetAllBG = null;
+    this.mainCullAllBGs = [];
+    this.lookCullAllBGs = [];
     this.prepareTriCullBG = null;
     this.triCullBGs = null;
     this.visDrawBG = null;
     for (const g of this.groups) {
       g.streaming.destroy();
-      g.clusterMetaBuf.destroy();
       g.shadowVisibleBuf.destroy();
-      g.groupReqBuf.destroy();
-      g.pageUseBuf.destroy();
     }
     this.sharedArena?.destroy();
     this.sharedArena = null;
