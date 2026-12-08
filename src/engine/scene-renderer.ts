@@ -974,7 +974,7 @@ export class VirtualMeshSceneRenderer {
     this.volMarchBGL = device.createBindGroupLayout({
       label: 'vgm-scene-vol-march-bgl',
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
         { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
         { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth' } },
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'comparison' } },
@@ -1259,7 +1259,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: volMod,
         entryPoint: 'fs_vol',
-        targets: [{ format: this.hdrFormat }],
+        targets: [{ format: 'r16float' }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
@@ -2390,7 +2390,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const volHalfTex = this.device.createTexture({
       label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
-      format: this.hdrFormat,
+      format: 'r16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const volHalfView = volHalfTex.createView();
@@ -4332,7 +4332,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       recordTs ? querySet : null,
       12,
       13,
-      settings.visMode === 0 ? 1.0 : 0.0
+      settings.visMode === 0 ? 1.0 : 0.0,
+      this.scene.volumetric.beamColor
     );
     if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
 

@@ -1,6 +1,6 @@
 import postprocessWgsl from './shaders/postprocess.wgsl?raw';
 
-const POST_PARAM_BYTES = 48; // 12 floats exact
+const POST_PARAM_BYTES = 64; // 16 floats exact (includes vec4 volBeamColor)
 const POST_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced uniform buffer!
 
 interface PostTargets {
@@ -12,8 +12,6 @@ interface PostTargets {
   qtrH: number;
   hdrTex: GPUTexture;
   hdrView: GPUTextureView;
-  bloomHalfTex: GPUTexture;
-  bloomHalfView: GPUTextureView;
   bloomQtrATex: GPUTexture;
   bloomQtrAView: GPUTextureView;
   bloomQtrBTex: GPUTexture;
@@ -168,12 +166,10 @@ export class HdrPostProcessor {
       });
 
     const hdrTex = mkTex('vgm-hdr-color', width, height);
-    const bloomHalfTex = mkTex('vgm-bloom-half', halfW, halfH);
     const bloomQtrATex = mkTex('vgm-bloom-qtr-a', qtrW, qtrH);
     const bloomQtrBTex = mkTex('vgm-bloom-qtr-b', qtrW, qtrH);
 
     const hdrView = hdrTex.createView();
-    const bloomHalfView = bloomHalfTex.createView();
     const bloomQtrAView = bloomQtrATex.createView();
     const bloomQtrBView = bloomQtrBTex.createView();
 
@@ -199,15 +195,13 @@ export class HdrPostProcessor {
       qtrH,
       hdrTex,
       hdrView,
-      bloomHalfTex,
-      bloomHalfView,
       bloomQtrATex,
       bloomQtrAView,
       bloomQtrBTex,
       bloomQtrBView,
       boundVolView: activeVol,
       extractBG: mkBG('vgm-post-ext-bg', 0, hdrView, hdrView, activeVol),
-      blurHBG: mkBG('vgm-post-bh-bg', 1, bloomHalfView, bloomHalfView, this.dummyVolView),
+      blurHBG: mkBG('vgm-post-bh-bg', 1, bloomQtrBView, bloomQtrBView, this.dummyVolView),
       blurVBG: mkBG('vgm-post-bv-bg', 2, bloomQtrAView, bloomQtrAView, this.dummyVolView),
       compositeBG: mkBG('vgm-post-comp-bg', 3, hdrView, bloomQtrBView, activeVol),
     };
@@ -224,7 +218,8 @@ export class HdrPostProcessor {
     querySet: GPUQuerySet | null = null,
     tsBeginIdx = -1,
     tsEndIdx = -1,
-    volStrength = 0.0
+    volStrength = 0.0,
+    volBeamColor: readonly [number, number, number] = [1, 1, 1]
   ): void {
     const t = this.targets;
     if (!t) return;
@@ -232,6 +227,9 @@ export class HdrPostProcessor {
     const invHalfW = 1 / t.halfW;
     const invHalfH = 1 / t.halfH;
     const effVol = visMode === 0 ? volStrength : 0.0;
+    const vr = volBeamColor[0] * effVol;
+    const vg = volBeamColor[1] * effVol;
+    const vb = volBeamColor[2] * effVol;
 
     const f = this.allF32;
     const stride = POST_PARAM_STRIDE >>> 2;
@@ -260,6 +258,10 @@ export class HdrPostProcessor {
       f[o + 9] = invHalfH;
       f[o + 10] = vStr;
       f[o + 11] = 0;
+      f[o + 12] = vStr > 0 ? vr : 0;
+      f[o + 13] = vStr > 0 ? vg : 0;
+      f[o + 14] = vStr > 0 ? vb : 0;
+      f[o + 15] = 0;
     };
 
     fill(0, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, 0, 0, 0, effVol);
@@ -269,10 +271,10 @@ export class HdrPostProcessor {
     this.device.queue.writeBuffer(this.allU, 0, f);
 
     if (visMode === 0) {
-      // Pass 1: HDR bright-pass extract -> half-res
+      // Pass 1: HDR bright-pass extract -> quarter-res B directly (4x fewer pixels & zero half-res RT!)
       const p1 = encoder.beginRenderPass({
         label: 'vgm-bloom-extract-pass',
-        colorAttachments: [{ view: t.bloomHalfView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
+        colorAttachments: [{ view: t.bloomQtrBView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
         ...(recordTs
           ? { timestampWrites: { querySet: querySet!, beginningOfPassWriteIndex: tsBeginIdx } }
           : {}),
@@ -282,7 +284,7 @@ export class HdrPostProcessor {
       p1.draw(3);
       p1.end();
 
-      // Pass 2: Horizontal wide Gaussian blur -> quarter-res A
+      // Pass 2: Horizontal wide Gaussian blur (quarter-res B -> quarter-res A)
       const p2 = encoder.beginRenderPass({
         label: 'vgm-bloom-blurh-pass',
         colorAttachments: [{ view: t.bloomQtrAView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
@@ -292,7 +294,7 @@ export class HdrPostProcessor {
       p2.draw(3);
       p2.end();
 
-      // Pass 3: Vertical wide Gaussian blur -> quarter-res B
+      // Pass 3: Vertical wide Gaussian blur (quarter-res A -> quarter-res B)
       const p3 = encoder.beginRenderPass({
         label: 'vgm-bloom-blurv-pass',
         colorAttachments: [{ view: t.bloomQtrBView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
@@ -329,7 +331,6 @@ export class HdrPostProcessor {
   private destroyTargets(): void {
     if (!this.targets) return;
     this.targets.hdrTex.destroy();
-    this.targets.bloomHalfTex.destroy();
     this.targets.bloomQtrATex.destroy();
     this.targets.bloomQtrBTex.destroy();
     this.targets = null;
