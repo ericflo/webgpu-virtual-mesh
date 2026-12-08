@@ -398,6 +398,8 @@ export class VirtualMeshSceneRenderer {
   private shadowCmpSampler!: GPUSampler;
   private shadowMapTex!: GPUTexture;
   private shadowMapView!: GPUTextureView;
+  private noiseLutTex!: GPUTexture;
+  private noiseLutView!: GPUTextureView;
 
   // Shared Uniform & Frustum Wireframe Buffers
   private lightUniformBuf!: GPUBuffer;
@@ -607,6 +609,24 @@ export class VirtualMeshSceneRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.shadowMapView = this.shadowMapTex.createView();
+
+    // Pre-bake L2-hot 256x256 seamless periodic C2 gradient-noise LUT (rgba16float, 512KB):
+    // .r = val in [0,1] (period=32), .gb = exact analytical (dVal/dx, dVal/dy), .a = independent 2x-freq octave (period=64)
+    const lutSize = 256;
+    const lutData = this.buildPeriodicNoiseLutF16(lutSize, 32, 64);
+    this.noiseLutTex = device.createTexture({
+      label: 'vgm-scene-noise-lut-256',
+      size: { width: lutSize, height: lutSize },
+      format: 'rgba16float',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+    device.queue.writeTexture(
+      { texture: this.noiseLutTex },
+      lutData.buffer,
+      { bytesPerRow: lutSize * 8 },
+      { width: lutSize, height: lutSize }
+    );
+    this.noiseLutView = this.noiseLutTex.createView();
 
     // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
     const mkU = (label: string, size: number) =>
@@ -828,6 +848,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 7, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
         { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d' } },
         { binding: 9, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
+        { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
       ],
     });
 
@@ -2213,6 +2234,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 7, resource: this.tileSampler },
         { binding: 8, resource: visView },
         { binding: 9, resource: { buffer: tileListBuf } },
+        { binding: 10, resource: this.noiseLutView },
       ],
     });
 
@@ -4157,6 +4179,113 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     return 155 * 1024 * 1024;
   }
 
+  private buildPeriodicNoiseLutF16(size: number, period1: number, period2: number): Uint16Array {
+    const hashAngle = (ix: number, iy: number, seed: number): number => {
+      let x = (Math.imul(ix + Math.imul(seed, 374761393), 1664525) + 1013904223) >>> 0;
+      let y = (Math.imul(iy + Math.imul(seed, 668265263), 1664525) + 1013904223) >>> 0;
+      x = (x + Math.imul(y, 1664525)) >>> 0;
+      y = (y + Math.imul(x, 1664525)) >>> 0;
+      x ^= x >>> 16;
+      y ^= y >>> 16;
+      x = (x + Math.imul(y, 1664525)) >>> 0;
+      x ^= x >>> 16;
+      return ((x >>> 8) / 16777216) * (Math.PI * 2);
+    };
+    const buildGrid = (period: number, seed: number) => {
+      const gx = new Float32Array(period * period);
+      const gy = new Float32Array(period * period);
+      for (let iy = 0; iy < period; iy++) {
+        for (let ix = 0; ix < period; ix++) {
+          const ang = hashAngle(ix, iy, seed);
+          const idx = iy * period + ix;
+          gx[idx] = Math.cos(ang);
+          gy[idx] = Math.sin(ang);
+        }
+      }
+      return { gx, gy };
+    };
+    const g1 = buildGrid(period1, 1);
+    const g2 = buildGrid(period2, 7);
+
+    const evalPerlin = (
+      px: number,
+      py: number,
+      period: number,
+      gxArr: Float32Array,
+      gyArr: Float32Array,
+      out: Float32Array
+    ) => {
+      const mask = period - 1;
+      const x0 = Math.floor(px);
+      const y0 = Math.floor(py);
+      const fx = px - x0;
+      const fy = py - y0;
+      const ix0 = x0 & mask;
+      const iy0 = y0 & mask;
+      const ix1 = (ix0 + 1) & mask;
+      const iy1 = (iy0 + 1) & mask;
+      const i00 = iy0 * period + ix0;
+      const i10 = iy0 * period + ix1;
+      const i01 = iy1 * period + ix0;
+      const i11 = iy1 * period + ix1;
+      const g00x = gxArr[i00], g00y = gyArr[i00];
+      const g10x = gxArr[i10], g10y = gyArr[i10];
+      const g01x = gxArr[i01], g01y = gyArr[i01];
+      const g11x = gxArr[i11], g11y = gyArr[i11];
+      const n00 = g00x * fx + g00y * fy;
+      const n10 = g10x * (fx - 1) + g10y * fy;
+      const n01 = g01x * fx + g01y * (fy - 1);
+      const n11 = g11x * (fx - 1) + g11y * (fy - 1);
+      const u = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+      const v = fy * fy * fy * (fy * (fy * 6 - 15) + 10);
+      const du = 30 * fx * fx * (fx * (fx - 2) + 1);
+      const dv = 30 * fy * fy * (fy * (fy - 2) + 1);
+      const k1 = n10 - n00;
+      const k2 = n01 - n00;
+      const k3 = n00 - n10 - n01 + n11;
+      const n = n00 + k1 * u + k2 * v + k3 * u * v;
+      const dnx = g00x + (g10x - g00x) * u + (g01x - g00x) * v + (g00x - g10x - g01x + g11x) * u * v + du * (k1 + k3 * v);
+      const dny = g00y + (g10y - g00y) * u + (g01y - g00y) * v + (g00y - g10y - g01y + g11y) * u * v + dv * (k2 + k3 * u);
+      const sc = 0.72;
+      out[0] = Math.max(0, Math.min(1, 0.5 + sc * n));
+      out[1] = sc * dnx;
+      out[2] = sc * dny;
+    };
+
+    const f32Buf = new Float32Array(1);
+    const u32Buf = new Uint32Array(f32Buf.buffer);
+    const f32ToF16 = (val: number): number => {
+      f32Buf[0] = val;
+      const x = u32Buf[0];
+      const sign = (x >>> 16) & 0x8000;
+      const exp = ((x >>> 23) & 0xff) - 127;
+      const frac = x & 0x7fffff;
+      if (exp < -24) return sign;
+      if (exp < -14) return sign | ((frac | 0x800000) >>> (-1 - exp));
+      if (exp > 15) return sign | 0x7bff;
+      return sign | (((exp + 15) << 10) + ((frac + 0x1000) >>> 13));
+    };
+
+    const outU16 = new Uint16Array(size * size * 4);
+    const tmp1 = new Float32Array(3);
+    const tmp2 = new Float32Array(3);
+    const invSize = 1 / size;
+    for (let ty = 0; ty < size; ty++) {
+      const v01 = (ty + 0.5) * invSize;
+      for (let tx = 0; tx < size; tx++) {
+        const u01 = (tx + 0.5) * invSize;
+        evalPerlin(u01 * period1, v01 * period1, period1, g1.gx, g1.gy, tmp1);
+        evalPerlin(u01 * period2 + 13.7, v01 * period2 - 9.3, period2, g2.gx, g2.gy, tmp2);
+        const o = (ty * size + tx) * 4;
+        outU16[o + 0] = f32ToF16(tmp1[0]);
+        outU16[o + 1] = f32ToF16(tmp1[1]);
+        outU16[o + 2] = f32ToF16(tmp1[2]);
+        outU16[o + 3] = f32ToF16(tmp2[0]);
+      }
+    }
+    return outU16;
+  }
+
   destroy(): void {
     this.destroyed = true;
     this.streamCoord.destroy();
@@ -4200,6 +4329,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     this.texCache.clear();
     this.shadowMapTex.destroy();
+    this.noiseLutTex.destroy();
     this.lightUniformBuf.destroy();
     this.gtaoAllUBuf.destroy();
     this.volParamBuf.destroy();

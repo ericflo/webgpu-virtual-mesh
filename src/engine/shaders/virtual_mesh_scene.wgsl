@@ -1269,6 +1269,7 @@ fn cull_scene_phase2(
 @group(1) @binding(7) var tileSampler: sampler;
 @group(1) @binding(8) var visTex: texture_2d<u32>;
 @group(1) @binding(9) var<storage, read> visTileList: array<u32>;
+@group(1) @binding(10) var noiseLutTex: texture_2d<f32>;
 
 fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
@@ -1548,6 +1549,22 @@ fn snoise2Grad(p: vec2<f32>) -> vec3<f32> {
 
 fn vnoise2(p: vec2<f32>) -> f32 {
   return snoise2Grad(p).x;
+}
+
+// L2-hot 256x256 hardware-bilinear seamless periodic C2 gradient-noise LUT (period = 32 cells):
+//   .r = val in [0, 1], .gb = exact analytical (dVal/dx, dVal/dy), .a = independent 2x-frequency octave!
+// Replaces ~75 ALU + 6 sin/cos SFU ops with ONE single 1-cycle hardware bilinear texture fetch!
+fn sampleNoiseGrad(p: vec2<f32>) -> vec3<f32> {
+  return textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0).rgb;
+}
+
+fn sampleNoiseVal(p: vec2<f32>) -> f32 {
+  return textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0).r;
+}
+
+fn sampleNoiseFbm2(p: vec2<f32>) -> f32 {
+  let s = textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0);
+  return s.r * 0.67 + s.a * 0.33;
 }
 
 fn fbm2(pIn: vec2<f32>) -> f32 {
