@@ -12,6 +12,24 @@ export interface SceneShadowOverlayContext {
 }
 
 /**
+ * Context passed to optional host-application opaque rigid overlay callbacks INSIDE the main HDR
+ * render pass (after VisBuffer resolve, BEFORE floor and sky so rigid depth gives hardware Early-Z
+ * rejection for floor/sky AND avoids an extra fullscreen rgba16float + depth32float render pass!).
+ */
+export interface SceneMainPassOverlayContext {
+  device: GPUDevice;
+  pass: GPURenderPassEncoder;
+  shadowMapView: GPUTextureView;
+  shadowCmpSampler: GPUSampler;
+  camera: OrbitCamera;
+  shadowViewProj: Mat4;
+  sunDir: Vec3;
+  width: number;
+  height: number;
+  timeSec: number;
+}
+
+/**
  * Context passed to optional host-application HDR overlay callbacks after scene VisBuffer/floor/sky
  * and BEFORE volumetric scattering, HDR bloom extraction, and ACES filmic tone mapping.
  */
@@ -36,6 +54,7 @@ export interface SceneHdrOverlayContext {
  */
 export interface SceneOverlayHooks {
   renderShadowPass?: (ctx: SceneShadowOverlayContext) => void;
+  renderMainPassOpaque?: (ctx: SceneMainPassOverlayContext) => void;
   renderHdrPass?: (ctx: SceneHdrOverlayContext) => void;
 }
 

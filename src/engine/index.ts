@@ -18,6 +18,7 @@ export {
   evaluateKeyframedTour,
   type SceneCameraBookmark,
   type SceneHdrOverlayContext,
+  type SceneMainPassOverlayContext,
   type SceneOverlayHooks,
   type SceneShadowBounds,
   type SceneShadowOverlayContext,

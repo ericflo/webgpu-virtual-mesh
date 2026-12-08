@@ -475,6 +475,8 @@ export class VirtualMeshSceneRenderer {
   private lookVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private lookMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private groupInFrustumScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
+  private prevMainResetDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
+  private groupReqDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
   private lastShadowVP = new Float32Array(16);
   private lastShadowFocus: Vec3 = [1e6, 1e6, 1e6];
   private lastShadowHalfExt = 0;
@@ -1753,6 +1755,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.frameIndex = 0;
     this.shadowDirty = true;
     this.steadyStateBytesWindow = [];
+    this.prevMainResetDirtyScratch.fill(1);
+    this.groupReqDirtyScratch.fill(1);
   }
 
   private rebuildGlobalVisBindGroups(): void {
@@ -3166,11 +3170,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           ? Math.max(4.5, shadowHalfExt * 0.12)
           : 2.5;
     const minMovingGap = this.shadowUpdateMinFrameGap >= 0 ? this.shadowUpdateMinFrameGap : 6;
+    const minDynShadowGap = this.shadowUpdateMinFrameGap >= 0 ? Math.max(2, this.shadowUpdateMinFrameGap) : 2;
     const hasOverlayShadowCasters = Boolean(this.overlayHooks?.renderShadowPass);
     const shouldUpdateShadow =
       this.shadowDirty ||
       this.frameIndex <= 2 ||
-      (this.movingInstanceShadowDirty && shadowFrameAge >= 2) ||
+      (this.movingInstanceShadowDirty && shadowFrameAge >= minDynShadowGap) ||
       (hasOverlayShadowCasters && shadowFrameAge >= Math.max(1, minMovingGap)) ||
       (this.shadowPendingInstallRefresh && (!moved || shadowFrameAge >= minMovingGap)) ||
       ((shadowMovedDist >= moveThresh || Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
@@ -3318,28 +3323,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.stationaryCullSettled++;
       }
 
-      // Clear per-frame group request buffers BEFORE culling so ctrl.requestedGroups is 100% exact every frame
-      // (never desynced when readback slots are busy or throttled!).
-      for (let i = 0; i < this.groups.length; i++) {
-        encoder.clearBuffer(this.groups[i].groupReqBuf);
-      }
-
-      // =========================================================================
-      // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
-      // =========================================================================
-      const cullPass = encoder.beginComputePass({
-        label: 'vgm-scene-cull-all',
-        ...(recordTs && querySet
-          ? {
-              timestampWrites: {
-                querySet,
-                beginningOfPassWriteIndex: 0,
-                endOfPassWriteIndex: 1,
-              },
-            }
-          : {}),
-      });
-
       // Fill all per-asset uniforms into ONE contiguous buffer -> 1 single writeBuffer IPC call instead of 30!
       const numGroups = this.groups.length;
       if (numGroups > this.mainVisCountsScratch.length) {
@@ -3350,6 +3333,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         this.lookVisCountsScratch = new Uint32Array(numGroups);
         this.lookMaxWgXScratch = new Uint32Array(numGroups);
         this.groupInFrustumScratch = new Uint8Array(numGroups);
+        this.prevMainResetDirtyScratch = new Uint8Array(numGroups).fill(1);
+        this.groupReqDirtyScratch = new Uint8Array(numGroups).fill(1);
       }
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
@@ -3489,12 +3474,44 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       uploadedBytes += TRI_CULL_PARAM_BYTES;
       this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
 
+      // Clear ONLY active or newly-exited group request buffers BEFORE culling (skips ~20-35 off-frustum clears/frame!)
+      const groupReqDirty = this.groupReqDirtyScratch;
+      for (let gi = 0; gi < numGroups; gi++) {
+        const reqActive = mainVisCounts[gi] > 0 || (runLookahead && lookVisCounts[gi] > 0);
+        if (reqActive || groupReqDirty[gi] !== 0) {
+          encoder.clearBuffer(this.groups[gi].groupReqBuf);
+          groupReqDirty[gi] = reqActive ? 1 : 0;
+        }
+      }
+
+      // =========================================================================
+      // PASS 1: GPU COMPUTE MICRO-LOD CULLING (2D WAVEFRONT-UNIFORM INSTANCE CULL!)
+      // =========================================================================
+      const cullPass = encoder.beginComputePass({
+        label: 'vgm-scene-cull-all',
+        ...(recordTs && querySet
+          ? {
+              timestampWrites: {
+                querySet,
+                beginningOfPassWriteIndex: 0,
+                endOfPassWriteIndex: 1,
+              },
+            }
+          : {}),
+      });
+
       cullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       cullPass.setPipeline(this.resetPipeline);
-      for (const g of this.groups) {
-        cullPass.setBindGroup(0, g.mainResetBG);
-        cullPass.dispatchWorkgroups(1);
-        if (shouldUpdateShadow) {
+      const prevMainResetDirty = this.prevMainResetDirtyScratch;
+      for (let gi = 0; gi < numGroups; gi++) {
+        const g = this.groups[gi];
+        const mActive = mainVisCounts[gi] > 0;
+        if (gi === 0 || mActive || prevMainResetDirty[gi] !== 0) {
+          cullPass.setBindGroup(0, g.mainResetBG);
+          cullPass.dispatchWorkgroups(1);
+          prevMainResetDirty[gi] = mActive ? 1 : 0;
+        }
+        if (shouldUpdateShadow && (gi === 0 || shadVisCounts[gi] > 0)) {
           cullPass.setBindGroup(0, g.shadowResetBG);
           cullPass.dispatchWorkgroups(1);
         }
@@ -3858,6 +3875,23 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         mainPass.setBindGroup(0, g.mainRenderBG);
         mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
       }
+    }
+
+    if (this.overlayHooks?.renderMainPassOpaque) {
+      this.overlayHooks.renderMainPassOpaque({
+        device: this.device,
+        pass: mainPass,
+        shadowMapView: this.shadowMapView,
+        shadowCmpSampler: this.shadowCmpSampler,
+        camera,
+        shadowViewProj: activeShadowVP,
+        sunDir,
+        width,
+        height,
+        timeSec,
+      });
+      // Re-bind lightBG at group 1 after host pipeline switch so floor/sky shaders see valid group 1!
+      mainPass.setBindGroup(1, targets.lightBG);
     }
 
     mainPass.setPipeline(this.mainFloorPipeline);
