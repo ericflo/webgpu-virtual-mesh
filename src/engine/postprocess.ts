@@ -26,9 +26,20 @@ interface PostTargets {
 }
 
 /**
+ * Picks the narrowest hardware-renderable HDR color target format supported by the device:
+ * - `rg11b10ufloat` (4 B/px, 2x less VRAM, 2x smaller mobile TBDR tile footprint & 2x less DRAM bandwidth)
+ *   whenever `rg11b10ufloat-renderable` is enabled on the device (Apple Silicon, Mali, Adreno, RTX/Vulkan).
+ * - Falls back cleanly to `rgba16float` (8 B/px) on WebGPU devices without the optional feature.
+ */
+export function selectHdrRenderFormat(device: GPUDevice): GPUTextureFormat {
+  return device.features.has('rg11b10ufloat-renderable') ? 'rg11b10ufloat' : 'rgba16float';
+}
+
+/**
  * Lightweight 4-pass HDR Bloom + Folded Volumetric Upsample + Filmic ACES Post-Process Renderer (~0.07 ms GPU).
  */
 export class HdrPostProcessor {
+  readonly hdrFormat: GPUTextureFormat;
   private readonly device: GPUDevice;
   private readonly bgl: GPUBindGroupLayout;
   private readonly sampler: GPUSampler;
@@ -46,6 +57,7 @@ export class HdrPostProcessor {
 
   constructor(device: GPUDevice, canvasFormat: GPUTextureFormat) {
     this.device = device;
+    this.hdrFormat = selectHdrRenderFormat(device);
     const module = device.createShaderModule({
       label: 'vgm-postprocess-shader',
       code: postprocessWgsl,
@@ -89,14 +101,14 @@ export class HdrPostProcessor {
       label: 'vgm-bloom-extract',
       layout,
       vertex: { module, entryPoint: 'vs_full' },
-      fragment: { module, entryPoint: 'fs_bloom_extract', targets: [{ format: 'rgba16float' }] },
+      fragment: { module, entryPoint: 'fs_bloom_extract', targets: [{ format: this.hdrFormat }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
     this.blurPipe = device.createRenderPipeline({
       label: 'vgm-bloom-blur',
       layout,
       vertex: { module, entryPoint: 'vs_full' },
-      fragment: { module, entryPoint: 'fs_bloom_blur', targets: [{ format: 'rgba16float' }] },
+      fragment: { module, entryPoint: 'fs_bloom_blur', targets: [{ format: this.hdrFormat }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
     this.compositePipe = device.createRenderPipeline({
@@ -151,7 +163,7 @@ export class HdrPostProcessor {
       this.device.createTexture({
         label,
         size: { width: w, height: h },
-        format: 'rgba16float',
+        format: this.hdrFormat,
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
       });
 

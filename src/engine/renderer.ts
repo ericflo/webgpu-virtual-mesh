@@ -15,7 +15,7 @@ import type { VgmMetadata } from './vgm-format.ts';
 import { VirtualMeshSceneRenderer, type FreeFlyInputs } from './scene-renderer.ts';
 import type { SceneOverlayHooks, VirtualMeshSceneDefinition } from './scene-types.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
-import { HdrPostProcessor } from './postprocess.ts';
+import { HdrPostProcessor, selectHdrRenderFormat } from './postprocess.ts';
 import { fetchStaticAssetMeta, planVgsRangesForAsset } from './static-range-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 
@@ -98,6 +98,7 @@ export class VirtualMeshRenderer {
   device!: GPUDevice;
   context!: GPUCanvasContext;
   canvasFormat!: GPUTextureFormat;
+  hdrFormat: GPUTextureFormat = 'rgba16float';
   hasTimestampQuery = false;
   adapterVendor = 'unknown';
   adapterArch = 'unknown';
@@ -258,6 +259,9 @@ export class VirtualMeshRenderer {
       requiredFeatures.push('timestamp-query');
       this.hasTimestampQuery = true;
     }
+    if (adapter.features.has('rg11b10ufloat-renderable')) {
+      requiredFeatures.push('rg11b10ufloat-renderable');
+    }
 
     const requiredLimits: Record<string, number> = {
       maxStorageBufferBindingSize: Math.min(
@@ -271,6 +275,7 @@ export class VirtualMeshRenderer {
       requiredFeatures,
       requiredLimits,
     });
+    this.hdrFormat = selectHdrRenderFormat(this.device);
 
     this.device.addEventListener('uncapturederror', (ev) => {
       const msg = (ev as GPUUncapturedErrorEvent).error?.message ?? 'Unknown WebGPU error';

@@ -45,7 +45,7 @@ export {
   type FeedbackSnapshot,
   type GpuFrameStats,
 } from './feedback.ts';
-export { HdrPostProcessor } from './postprocess.ts';
+export { HdrPostProcessor, selectHdrRenderFormat } from './postprocess.ts';
 export {
   OrbitCamera,
   extractFrustumPlanesWebGPU,

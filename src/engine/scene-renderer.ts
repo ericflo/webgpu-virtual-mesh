@@ -20,7 +20,7 @@ import {
   type OrbitCamera,
   type Vec3,
 } from './math.ts';
-import type { HdrPostProcessor } from './postprocess.ts';
+import { selectHdrRenderFormat, type HdrPostProcessor } from './postprocess.ts';
 import type { EngineSettings, GpuTimingStats, TelemetrySnapshot } from './renderer.ts';
 import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager, type StreamingLookaheadOptions } from './streaming-manager.ts';
@@ -335,6 +335,7 @@ const FRUSTUM_EDGE_INDICES = [
  */
 export class VirtualMeshSceneRenderer {
   readonly device: GPUDevice;
+  readonly hdrFormat: GPUTextureFormat;
   readonly scene: VirtualMeshSceneDefinition;
 
   tourActive = false;
@@ -520,6 +521,7 @@ export class VirtualMeshSceneRenderer {
 
   constructor(device: GPUDevice, scene: VirtualMeshSceneDefinition) {
     this.device = device;
+    this.hdrFormat = selectHdrRenderFormat(device);
     this.scene = scene;
     this.activeBookmarkId = this.scene.bookmarks[0]?.id ?? '';
     const maxStorageBytes = Math.min(
@@ -1082,7 +1084,7 @@ export class VirtualMeshSceneRenderer {
           module: sceneMod,
           entryPoint: 'fs_vis_tile',
           constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0, SPEC_DEBUG_VIS: debugVis ? 1 : 0 },
-          targets: [{ format: 'rgba16float' }],
+          targets: [{ format: this.hdrFormat }],
         },
         primitive: { topology: 'triangle-list', cullMode: 'none' },
         depthStencil: {
@@ -1102,7 +1104,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: sceneMod,
         entryPoint: 'fs_scene_floor',
-        targets: [{ format: 'rgba16float' }],
+        targets: [{ format: this.hdrFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: {
@@ -1119,7 +1121,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: sceneMod,
         entryPoint: 'fs_scene_sky',
-        targets: [{ format: 'rgba16float' }],
+        targets: [{ format: this.hdrFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: {
@@ -1147,7 +1149,7 @@ export class VirtualMeshSceneRenderer {
         entryPoint: 'fs_scene_frustum',
         targets: [
           {
-            format: 'rgba16float',
+            format: this.hdrFormat,
             blend: {
               color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
               alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
@@ -1170,7 +1172,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: volMod,
         entryPoint: 'fs_vol',
-        targets: [{ format: 'rgba16float' }],
+        targets: [{ format: this.hdrFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
@@ -2144,7 +2146,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const volHalfTex = this.device.createTexture({
       label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
-      format: 'rgba16float',
+      format: this.hdrFormat,
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const volHalfView = volHalfTex.createView();
