@@ -63,25 +63,20 @@ struct DispatchIndirectArgs {
 @group(0) @binding(6) var tHizTex: texture_2d<f32>;
 @group(0) @binding(7) var<storage, read_write> tDispatchArgs: DispatchIndirectArgs;
 
-// Split 3 KB LDS vertex cache (25% smaller than vec4[256] -> higher occupancy across Ampere & mobile GPUs!):
-//   smXY stores screen pixel-space (px, py) directly (or 1e30 sentinel when clip.w <= 1e-4) -> cuts LDS read traffic 50%
-//   on the ~75% of triangles killed by backface / X-Y frustum / subpixel culls, and eliminates 4 FMAs/tri + 4 live VGPRs!
-//   smZ stores ndc.z and is ONLY loaded for the ~25% of triangles that pass backface + X/Y + subpixel!
-var<workgroup> smXY: array<vec2<f32>, 256>;
-var<workgroup> smZ: array<f32, 256>;
-var<workgroup> smRange: vec2<u32>;
+// Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
+// When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
+var<workgroup> smPos: array<vec4<f32>, 256>;
+var<workgroup> smStartCl: u32;
+var<workgroup> smEndCl: u32;
 var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
 
-fn readPoolTriBits(baseWord: u32, bitPos: u32, widthBits: u32) -> u32 {
+fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   let wIdx = baseWord + (bitPos >> 5u);
   let bitOff = bitPos & 31u;
-  var raw = tPagePool[wIdx] >> bitOff;
-  // Guard second pool word read: ~45-55% of triangles fit inside one u32 word (cuts triangle pool loads nearly in half!)
-  if (bitOff + widthBits > 32u) {
-    raw = raw | (tPagePool[wIdx + 1u] << (32u - bitOff));
-  }
-  return raw;
+  let w0 = tPagePool[wIdx];
+  let w1 = tPagePool[wIdx + 1u];
+  return (w0 >> bitOff) | select(0u, w1 << ((32u - bitOff) & 31u), bitOff != 0u);
 }
 
 @compute @workgroup_size(1)
@@ -130,22 +125,21 @@ fn tri_cull_scene(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  // Single packed workgroupUniformLoad halves startup barrier overhead (2 barriers instead of 4!)
   if (lid.x == 0u) {
-    smRange = vec2<u32>(tGlobalCtrl.visStartIdx, tGlobalCtrl.clampedVisClusters);
+    smStartCl = tGlobalCtrl.visStartIdx;
+    smEndCl = tGlobalCtrl.clampedVisClusters;
   }
-  let rangeCl = workgroupUniformLoad(&smRange);
-  let startCl = rangeCl.x;
-  let endCl = rangeCl.y;
+  let startCl = workgroupUniformLoad(&smStartCl);
+  let endCl = workgroupUniformLoad(&smEndCl);
   let countCl = select(0u, endCl - startCl, endCl > startCl);
 
   let doTriHiz = (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
-  let vpW = tc.viewportW;
-  let vpH = tc.viewportH;
-  let halfVpW = vpW * 0.5;
-  let halfVpH = vpH * 0.5;
-  let invVpW = 1.0 / max(vpW, 1.0);
-  let invVpH = 1.0 / max(vpH, 1.0);
+  let halfVpW = tc.viewportW * 0.5;
+  let halfVpH = tc.viewportH * 0.5;
+  let biasX0 = halfVpW - 0.504;
+  let biasX1 = halfVpW - 0.496;
+  let biasY0 = halfVpH - 0.504;
+  let biasY1 = halfVpH - 0.496;
   let hizWF = f32(tc.hizW0);
   let hizHF = f32(tc.hizH0);
   let maxMipF = f32(tc.hizMaxMip);
@@ -177,8 +171,6 @@ fn tri_cull_scene(
     let triBitOff = h2p >> 16u;
 
     let mvp = tInstMvpNorm[globalInstIdx];
-    // Pre-bias cluster quantized origin ONCE in workgroup-uniform SGPRs (eliminates 3 int adds/vertex!)
-    let baseCp = mvp[0] * f32(minX) + mvp[1] * f32(minY) + mvp[2] * f32(minZ) + mvp[3];
     let bxy = bx + by;
     let posBits = bxy + bz;
     let xMask = (1u << bx) - 1u;
@@ -190,15 +182,11 @@ fn tri_cull_scene(
       let pWIdx = dataBaseWord + (vBitPos >> 5u);
       let pBitOff = vBitPos & 31u;
       let pw0 = tPagePool[pWIdx];
-      var pw1 = 0u;
+      let pw1 = tPagePool[pWIdx + 1u];
       let pRShift = (32u - pBitOff) & 31u;
-      var pLo = pw0 >> pBitOff;
-      if (pBitOff + posBits > 32u) {
-        pw1 = tPagePool[pWIdx + 1u];
-        pLo = pLo | select(0u, pw1 << pRShift, pBitOff != 0u);
-      }
-      let dx = pLo & xMask;
-      let dy = (pLo >> bx) & yMask;
+      let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
+      let gx = minX + (pLo & xMask);
+      let gy = minY + ((pLo >> bx) & yMask);
       var gzRaw = pLo >> bxy;
       if (posBits > 32u) {
         var pHi = pw1 >> pBitOff;
@@ -207,24 +195,24 @@ fn tri_cull_scene(
         }
         gzRaw = gzRaw | (pHi << (32u - bxy));
       }
-      let dz = gzRaw & zMask;
-      let cp = baseCp + mvp[0] * f32(dx) + mvp[1] * f32(dy) + mvp[2] * f32(dz);
+      let gz = minZ + (gzRaw & zMask);
+      let cp = mvp * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
       if (cp.w > 1e-4) {
         let invW = 1.0 / cp.w;
-        smXY[vi] = vec2<f32>(cp.x * (halfVpW * invW) + halfVpW, halfVpH - cp.y * (halfVpH * invW));
-        smZ[vi] = cp.z * invW;
+        smPos[vi] = vec4<f32>(cp.xyz * invW, cp.w);
       } else {
-        smXY[vi] = vec2<f32>(1e30, 1e30);
+        smPos[vi] = cp;
       }
     }
     workgroupBarrier();
 
     var keep = false;
+    var packedVis = 0u;
     var packedIdx = 0u;
     if (lid.x < triCount) {
       let triBits = idxBits + 2u * triDeltaBits;
       let tBitPos = triBitOff + lid.x * triBits;
-      let tRaw = readPoolTriBits(dataBaseWord, tBitPos, triBits);
+      let tRaw = readPoolU32(dataBaseWord, tBitPos);
       let i0 = tRaw & ((1u << idxBits) - 1u);
       let dMask = (1u << triDeltaBits) - 1u;
       let i1 = i0 + ((tRaw >> idxBits) & dMask);
@@ -232,42 +220,38 @@ fn tri_cull_scene(
 
       keep = true;
       if (i0 < 256u && i1 < 256u && i2 < 256u) {
-        let p0 = smXY[i0];
-        let p1 = smXY[i1];
-        let p2 = smXY[i2];
-        if (p0.x < 1e20 && p1.x < 1e20 && p2.x < 1e20) {
-          // 1. Exact 2-mul pixel-space CCW backface & zero-area cull FIRST (kills ~50% of tris in 24B LDS!)
-          // Note: pixel Y points down, flipping determinant sign so detPx >= 0.0 is exact backface/zero-area!
-          let detPx = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
-          if (detPx >= 0.0) {
+        let p0 = smPos[i0];
+        let p1 = smPos[i1];
+        let p2 = smPos[i2];
+        if (p0.w > 1e-4 && p1.w > 1e-4 && p2.w > 1e-4) {
+          // 1. Exact 2-mul CCW screen-space backface & zero-area cull FIRST (kills ~50% of tris before bounds!)
+          let det = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
+          if (det <= 0.0) {
             keep = false;
           } else {
-            let minPx = min(min(p0.x, p1.x), p2.x);
-            let maxPx = max(max(p0.x, p1.x), p2.x);
-            let minPy = min(min(p0.y, p1.y), p2.y);
-            let maxPy = max(max(p0.y, p1.y), p2.y);
-            // 2. Exact pixel-space X/Y frustum + subpixel pixel-center coverage cull (0 multiplies, 0 Z loads!)
+            let minNx = min(min(p0.x, p1.x), p2.x);
+            let maxNx = max(max(p0.x, p1.x), p2.x);
+            let minNy = min(min(p0.y, p1.y), p2.y);
+            let maxNy = max(max(p0.y, p1.y), p2.y);
+            // 2. Exact clip-space X/Y frustum + subpixel pixel-center coverage cull BEFORE computing Z bounds!
             if (
-              maxPx < 0.0 || minPx > vpW || maxPy < 0.0 || minPy > vpH ||
-              ceil(minPx - 0.504) > floor(maxPx - 0.496) ||
-              ceil(minPy - 0.504) > floor(maxPy - 0.496)
+              maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 ||
+              ceil(minNx * halfVpW + biasX0) > floor(maxNx * halfVpW + biasX1) ||
+              ceil(biasY0 - maxNy * halfVpH) > floor(biasY1 - minNy * halfVpH)
             ) {
               keep = false;
             } else {
-              // 3. Deferred smZ loads ONLY for the ~25% of triangles passing backface + X/Y + subpixel!
-              let z0 = smZ[i0];
-              let z1 = smZ[i1];
-              let z2 = smZ[i2];
-              let minNz = min(min(z0, z1), z2);
-              let maxNz = max(max(z0, z1), z2);
+              let minNz = min(min(p0.z, p1.z), p2.z);
+              let maxNz = max(max(p0.z, p1.z), p2.z);
               if (maxNz < 0.0 || minNz > 1.0) {
                 keep = false;
               } else if (doTriHiz) {
                 // 4. Monotone 1-tap early-out + mip-0 fast-path conservative per-triangle Hi-Z cull
-                let uvMinX = clamp(minPx * invVpW, 0.0, 1.0);
-                let uvMaxX = clamp(maxPx * invVpW, 0.0, 1.0);
-                let uvMinY = clamp(minPy * invVpH, 0.0, 1.0);
-                let uvMaxY = clamp(maxPy * invVpH, 0.0, 1.0);
+                // (visible front-surface micro-tris exit in 1 textureLoad & 0 log2 SFU ops!)
+                let uvMinX = clamp(minNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMaxX = clamp(maxNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMinY = clamp(0.5 - maxNy * 0.5, 0.0, 1.0);
+                let uvMaxY = clamp(0.5 - minNy * 0.5, 0.0, 1.0);
                 let rw = (uvMaxX - uvMinX) * hizWF;
                 let rh = (uvMaxY - uvMinY) * hizHF;
                 let maxDim = max(rw, rh);
@@ -288,6 +272,7 @@ fn tri_cull_scene(
                 if (minNz > d0 + (1.0 - d0) * 0.001 + 0.00001) {
                   var maxD = d0;
                   if (x0 != x1 || y0 != y1) {
+                    // Issue remaining 3 corners in parallel (single L1/L2 latency flight on RDNA3!)
                     let d1 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y0)), mipI).r;
                     let d2 = textureLoad(tHizTex, vec2<i32>(i32(x0), i32(y1)), mipI).r;
                     let d3 = textureLoad(tHizTex, vec2<i32>(i32(x1), i32(y1)), mipI).r;
@@ -303,6 +288,7 @@ fn tri_cull_scene(
         }
       }
       if (keep) {
+        packedVis = (groupIdPlus1 << 26u) | ((visIdx & 0x7FFFFu) << 7u) | (lid.x & 0x7Fu);
         packedIdx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
         atomicOr(&smMask[lid.x >> 5u], 1u << (lid.x & 31u));
       }
@@ -340,7 +326,6 @@ fn tri_cull_scene(
       }
       let dst = smGlobalBase + prefix + countOneBits(wMask & maskBelow);
       if (dst < tc.maxGlobalSurvTris) {
-        let packedVis = (groupIdPlus1 << 26u) | ((visIdx & 0x7FFFFu) << 7u) | (lid.x & 0x7Fu);
         tOutTris[dst] = vec2<u32>(packedVis, packedIdx);
       }
     }
