@@ -4,6 +4,7 @@ import gtaoWgsl from './shaders/gtao.wgsl?raw';
 import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import visClassifyWgsl from './shaders/vis_classify.wgsl?raw';
 import visTriCullWgsl from './shaders/vis_tri_cull.wgsl?raw';
+import sceneResetAllWgsl from './shaders/scene_reset_all.wgsl?raw';
 import volumetricLightWgsl from './shaders/volumetric_light.wgsl?raw';
 
 import {
@@ -72,7 +73,6 @@ interface SceneAssetGroup {
   instanceCount: number;
   maxVisible: number;
   clusterMetaBuf: GPUBuffer;
-  instancesBuf: GPUBuffer;
   // Main camera culling & rendering buffers (views into coalesced allInstUniformBuf!)
   mainUniformOffset: number;
   mainUniformF32: Float32Array;
@@ -87,7 +87,6 @@ interface SceneAssetGroup {
   shadowVisInstU16: Uint16Array;
   shadowVisWgU16: Uint16Array;
   shadowVisibleBuf: GPUBuffer;
-  shadowInstMvpBuf: GPUBuffer;
   // GPU lookahead prefetch uniform slice (3rd slice in coalesced allInstUniformBuf!)
   lookaheadUniformOffset: number;
   lookaheadUniformF32: Float32Array;
@@ -117,8 +116,6 @@ interface SceneAssetGroup {
   diffTex: GPUTexture;
   norTex: GPUTexture; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
   // Bind groups (rebuilt on pool resize)
-  mainResetBG: GPUBindGroup;
-  shadowResetBG: GPUBindGroup;
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
   lookaheadComputeBG: GPUBindGroup;
@@ -373,10 +370,14 @@ export class VirtualMeshSceneRenderer {
   private allInstUniformArr: ArrayBuffer | null = null;
   private allMainCtrlBuf: GPUBuffer | null = null;
   private allShadowCtrlBuf: GPUBuffer | null = null;
+  private sceneAllInstancesBuf: GPUBuffer | null = null;
   private sceneVisibleBuf: GPUBuffer | null = null;
   private sceneInstMvpBuf: GPUBuffer | null = null;
+  private sceneShadowInstMvpBuf: GPUBuffer | null = null;
   private sceneOutTrisBuf: GPUBuffer | null = null;
   private triCullDispatchBuf: GPUBuffer | null = null;
+  private mainResetAllBG: GPUBindGroup | null = null;
+  private shadowResetAllBG: GPUBindGroup | null = null;
   private prepareTriCullBG: GPUBindGroup | null = null;
   private triCullBGs: [GPUBindGroup, GPUBindGroup] | null = null;
   private visDrawBG: GPUBindGroup | null = null;
@@ -414,7 +415,7 @@ export class VirtualMeshSceneRenderer {
   private frustumVertBuf!: GPUBuffer;
 
   // Bind Group Layouts
-  private resetBGL!: GPUBindGroupLayout;
+  private resetAllBGL!: GPUBindGroupLayout;
   private computeBGL!: GPUBindGroupLayout;
   private computeHizBGL!: GPUBindGroupLayout;
   private prepareTriCullBGL!: GPUBindGroupLayout;
@@ -437,8 +438,8 @@ export class VirtualMeshSceneRenderer {
   private visClassifyBGL!: GPUBindGroupLayout;
 
   // Pipelines
-  private resetPipeline!: GPUComputePipeline;
-  private resetPhase2Pipeline!: GPUComputePipeline;
+  private resetAllPipeline!: GPUComputePipeline;
+  private resetPhase2AllPipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
@@ -566,6 +567,10 @@ export class VirtualMeshSceneRenderer {
     const visTriCullMod = device.createShaderModule({
       label: 'vgm-scene-vis-tri-cull-shader',
       code: visTriCullWgsl,
+    });
+    const resetAllMod = device.createShaderModule({
+      label: 'vgm-scene-reset-all-shader',
+      code: sceneResetAllWgsl,
     });
 
     this.matSampler = device.createSampler({
@@ -732,10 +737,10 @@ export class VirtualMeshSceneRenderer {
       ],
     });
 
-    this.resetBGL = device.createBindGroupLayout({
-      label: 'vgm-scene-reset-bgl',
+    this.resetAllBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-reset-all-bgl',
       entries: [
-        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
@@ -934,21 +939,21 @@ export class VirtualMeshSceneRenderer {
     });
 
     // --- Compute Pipelines ---
-    const resetLayout = device.createPipelineLayout({
-      bindGroupLayouts: [this.resetBGL, this.computeHizBGL],
+    const resetAllLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.resetAllBGL, this.computeHizBGL],
     });
     const computeLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
     });
-    this.resetPipeline = device.createComputePipeline({
-      label: 'vgm-scene-reset-indirect',
-      layout: resetLayout,
-      compute: { module: sceneMod, entryPoint: 'reset_scene_indirect' },
+    this.resetAllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-reset-all',
+      layout: resetAllLayout,
+      compute: { module: resetAllMod, entryPoint: 'reset_scene_all' },
     });
-    this.resetPhase2Pipeline = device.createComputePipeline({
-      label: 'vgm-scene-reset-phase2',
-      layout: resetLayout,
-      compute: { module: sceneMod, entryPoint: 'reset_scene_phase2' },
+    this.resetPhase2AllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-reset-phase2-all',
+      layout: resetAllLayout,
+      compute: { module: resetAllMod, entryPoint: 'reset_scene_phase2_all' },
     });
     this.cullPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull',
@@ -1379,7 +1384,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const allInstUniformBuf = this.device.createBuffer({
       label: 'vgm-scene-all-inst-uniforms',
       size: allUniformBytes,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.allInstUniformArr = allInstUniformArr;
     this.allInstUniformBuf = allInstUniformBuf;
@@ -1388,7 +1393,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const groupInstOffsets: number[] = [];
     for (const { spec } of validMetas) {
       groupInstOffsets.push(totalSceneInstances);
-      totalSceneInstances += byAsset.get(spec.id)!.length;
+      // Round stride to multiple of 8 instances: 8*160B=1280B (5*256B) & 8*64B=512B (2*256B)
+      // guaranteeing exact 256-byte minStorageBufferOffsetAlignment for both instances and MVPs!
+      totalSceneInstances += Math.max(8, (byAsset.get(spec.id)!.length + 7) & ~7);
     }
 
     if (numGroups > MAX_VIS_ASSET_GROUPS) {
@@ -1408,6 +1415,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       size: ctrlBufBytes,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT,
     });
+    const allInstCpuF32 = new Float32Array(Math.max(8, totalSceneInstances) * 40);
+    this.sceneAllInstancesBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-instances',
+      size: allInstCpuF32.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
     this.sceneVisibleBuf = this.device.createBuffer({
       label: 'vgm-scene-global-visible',
       size: MAX_GLOBAL_VIS_CLUSTERS * 32,
@@ -1415,7 +1428,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
     this.sceneInstMvpBuf = this.device.createBuffer({
       label: 'vgm-scene-global-inst-mvp',
-      size: Math.max(1, totalSceneInstances) * 64,
+      size: Math.max(8, totalSceneInstances) * 64,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneShadowInstMvpBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-shad-mvp',
+      size: Math.max(8, totalSceneInstances) * 64,
       usage: GPUBufferUsage.STORAGE,
     });
     this.sceneOutTrisBuf = this.device.createBuffer({
@@ -1523,12 +1541,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           instF32[off + 38] = wcz;
           instF32[off + 39] = worldRad;
         }
-        const instancesBuf = this.device.createBuffer({
-          label: `vgm-scene-inst-${spec.id}`,
-          size: instF32.byteLength,
-          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-        });
-        this.device.queue.writeBuffer(instancesBuf, 0, instF32);
+        allInstCpuF32.set(instF32, globalInstOffset * 40);
 
         const instanceWorldSpheres = new Float32Array(list.length * 4);
         const instanceMaxScales = new Float32Array(list.length);
@@ -1664,11 +1677,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           size: maxVisible * 32,
           usage: GPUBufferUsage.STORAGE,
         });
-        const shadowInstMvpBuf = this.device.createBuffer({
-          label: `vgm-scene-mvp-shad-${spec.id}`,
-          size: Math.max(1, list.length) * 64,
-          usage: GPUBufferUsage.STORAGE,
-        });
 
         const groupReqBuf = this.device.createBuffer({
           label: `vgm-scene-req-${spec.id}`,
@@ -1698,7 +1706,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           instanceCount: list.length,
           maxVisible,
           clusterMetaBuf,
-          instancesBuf,
           mainUniformOffset,
           mainUniformF32,
           mainUniformU32,
@@ -1711,7 +1718,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           shadowVisInstU16,
           shadowVisWgU16,
           shadowVisibleBuf,
-          shadowInstMvpBuf,
           lookaheadUniformOffset,
           lookaheadUniformF32,
           lookaheadUniformU32,
@@ -1736,8 +1742,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           pageUseBuf,
           diffTex,
           norTex,
-          mainResetBG: null as unknown as GPUBindGroup,
-          shadowResetBG: null as unknown as GPUBindGroup,
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
           lookaheadComputeBG: null as unknown as GPUBindGroup,
@@ -1750,6 +1754,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
 
     if (this.destroyed) return;
+    this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, 0, allInstCpuF32);
     this.groups = loadedGroups;
     this.groupByAssetId.clear();
     for (const g of loadedGroups) {
@@ -1793,17 +1798,44 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   private rebuildGlobalVisBindGroups(): void {
     if (
       this.groups.length === 0 ||
+      !this.allInstUniformBuf ||
+      !this.sceneAllInstancesBuf ||
       !this.sceneVisibleBuf ||
       !this.sceneInstMvpBuf ||
+      !this.sceneShadowInstMvpBuf ||
       !this.sceneOutTrisBuf ||
       !this.allMainCtrlBuf ||
+      !this.allShadowCtrlBuf ||
       !this.triCullDispatchBuf
     ) {
+      this.mainResetAllBG = null;
+      this.shadowResetAllBG = null;
       this.visDrawBG = null;
       this.prepareTriCullBG = null;
       this.triCullBGs = null;
       return;
     }
+    const sliceBytes = this.groups.length * INST_UNIFORM_STRIDE;
+    this.mainResetAllBG = this.device.createBindGroup({
+      label: 'vgm-scene-reset-all-main-bg',
+      layout: this.resetAllBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.allInstUniformBuf, offset: 0, size: sliceBytes } },
+        { binding: 3, resource: { buffer: this.sceneAllInstancesBuf } },
+        { binding: 5, resource: { buffer: this.allMainCtrlBuf } },
+        { binding: 10, resource: { buffer: this.sceneInstMvpBuf } },
+      ],
+    });
+    this.shadowResetAllBG = this.device.createBindGroup({
+      label: 'vgm-scene-reset-all-shad-bg',
+      layout: this.resetAllBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes, size: sliceBytes } },
+        { binding: 3, resource: { buffer: this.sceneAllInstancesBuf } },
+        { binding: 5, resource: { buffer: this.allShadowCtrlBuf } },
+        { binding: 10, resource: { buffer: this.sceneShadowInstMvpBuf } },
+      ],
+    });
     const pagePoolBuffer = this.groups[0].pool.pagePoolBuffer;
     this.visDrawBG = this.device.createBindGroup({
       label: 'vgm-scene-global-vis-draw-bg',
@@ -1850,26 +1882,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const mainURes = { buffer: uBuf, offset: g.mainUniformOffset, size: INST_UNIFORM_BYTES };
     const shadURes = { buffer: uBuf, offset: g.shadowUniformOffset, size: INST_UNIFORM_BYTES };
     const lookURes = { buffer: uBuf, offset: g.lookaheadUniformOffset, size: INST_UNIFORM_BYTES };
-    g.mainResetBG = this.device.createBindGroup({
-      label: `vgm-scene-rst-main-${g.spec.id}`,
-      layout: this.resetBGL,
-      entries: [
-        { binding: 0, resource: mainURes },
-        { binding: 3, resource: { buffer: g.instancesBuf } },
-        { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
-        { binding: 10, resource: { buffer: this.sceneInstMvpBuf! } },
-      ],
-    });
-    g.shadowResetBG = this.device.createBindGroup({
-      label: `vgm-scene-rst-shad-${g.spec.id}`,
-      layout: this.resetBGL,
-      entries: [
-        { binding: 0, resource: shadURes },
-        { binding: 3, resource: { buffer: g.instancesBuf } },
-        { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
-        { binding: 10, resource: { buffer: g.shadowInstMvpBuf } },
-      ],
-    });
+    const instRes = {
+      buffer: this.sceneAllInstancesBuf!,
+      offset: g.globalInstOffset * 160,
+      size: Math.max(160, g.instanceCount * 160),
+    };
     g.mainComputeBG = this.device.createBindGroup({
       label: `vgm-scene-cbg-main-${g.spec.id}`,
       layout: this.computeBGL,
@@ -1877,7 +1894,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: mainURes },
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
-        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
@@ -1892,7 +1909,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: shadURes },
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
-        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 5, resource: { buffer: this.allShadowCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
@@ -1907,7 +1924,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: lookURes },
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.pool.pageTableBuffer } },
-        { binding: 3, resource: { buffer: g.instancesBuf } },
+        { binding: 3, resource: instRes },
         { binding: 4, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 5, resource: { buffer: this.allMainCtrlBuf! } },
         { binding: 6, resource: { buffer: g.groupReqBuf } },
@@ -1923,7 +1940,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: shadURes },
         { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
-        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
+        { binding: 11, resource: { buffer: this.sceneShadowInstMvpBuf! } },
       ],
     });
 
@@ -1938,7 +1955,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: this.sceneVisibleBuf! } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
-        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: instRes },
         { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
         { binding: 6, resource: diffView },
         { binding: 7, resource: norView },
@@ -1954,12 +1971,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 1, resource: { buffer: g.clusterMetaBuf } },
         { binding: 2, resource: { buffer: g.shadowVisibleBuf } },
         { binding: 3, resource: { buffer: g.pool.pagePoolBuffer } },
-        { binding: 4, resource: { buffer: g.instancesBuf } },
+        { binding: 4, resource: instRes },
         { binding: 5, resource: { buffer: g.pool.pageLoadFramesBuffer } },
         { binding: 6, resource: diffView },
         { binding: 7, resource: norView },
         { binding: 9, resource: this.matSampler },
-        { binding: 11, resource: { buffer: g.shadowInstMvpBuf } },
+        { binding: 11, resource: { buffer: this.sceneShadowInstMvpBuf! } },
       ],
     });
   }
@@ -2470,7 +2487,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     g.instanceMaxScales[instanceIndex] = maxScale;
     g.instanceParentRadii[instanceIndex] = g.localParentRad * maxScale * 1.01;
 
-    this.device.queue.writeBuffer(g.instancesBuf, off * 4, cpu, off, 40);
+    this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, (g.globalInstOffset + instanceIndex) * 160, cpu, off, 40);
     this.stationaryCullSettled = 0;
     this.movingInstanceShadowDirty = true;
     return true;
@@ -3042,7 +3059,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[108] = visCount;
     u32[109] = useCompact;
     u32[110] = effectiveFullWgX;
-    u32[111] = isShadow ? 0 : g.globalInstOffset;
+    u32[111] = g.globalInstOffset;
     f.set(curViewMat, 240);
     f.set(curProjMat, 256);
     return { visCount, maxWgX };
@@ -3534,19 +3551,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       });
 
       cullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
-      cullPass.setPipeline(this.resetPipeline);
-      const prevMainResetDirty = this.prevMainResetDirtyScratch;
-      for (let gi = 0; gi < numGroups; gi++) {
-        const g = this.groups[gi];
-        const mActive = mainVisCounts[gi] > 0;
-        if (gi === 0 || mActive || prevMainResetDirty[gi] !== 0) {
-          cullPass.setBindGroup(0, g.mainResetBG);
-          cullPass.dispatchWorkgroups(1);
-          prevMainResetDirty[gi] = mActive ? 1 : 0;
-        }
-        if (shouldUpdateShadow && (gi === 0 || shadVisCounts[gi] > 0)) {
-          cullPass.setBindGroup(0, g.shadowResetBG);
-          cullPass.dispatchWorkgroups(1);
+      // Single-dispatch parallel control reset + MVP/Hi-Z prepass across ALL asset groups (0 inter-group barriers!)
+      if (this.mainResetAllBG && numGroups > 0) {
+        cullPass.setPipeline(this.resetAllPipeline);
+        cullPass.setBindGroup(0, this.mainResetAllBG);
+        cullPass.dispatchWorkgroups(numGroups);
+        if (shouldUpdateShadow && this.shadowResetAllBG) {
+          cullPass.setBindGroup(0, this.shadowResetAllBG);
+          cullPass.dispatchWorkgroups(numGroups);
         }
       }
 
@@ -3711,15 +3723,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-cull-p2' });
       p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
-      p2CullPass.setPipeline(this.resetPhase2Pipeline);
       const sortedVisGroups = this.visSortEntries;
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
-      for (let i = 0; i < sortedVisGroups.length; i++) {
-        const entry = sortedVisGroups[i];
-        if (!entry.inFrustum) continue;
-        p2CullPass.setBindGroup(0, entry.g.mainResetBG);
-        p2CullPass.dispatchWorkgroups(1);
+      if (this.mainResetAllBG && this.groups.length > 0) {
+        p2CullPass.setPipeline(this.resetPhase2AllPipeline);
+        p2CullPass.setBindGroup(0, this.mainResetAllBG);
+        p2CullPass.dispatchWorkgroups(this.groups.length);
       }
       p2CullPass.setPipeline(this.cullPhase2Pipeline);
       for (let i = 0; i < sortedVisGroups.length; i++) {
@@ -4300,23 +4310,27 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.allMainCtrlBuf = null;
     this.allShadowCtrlBuf?.destroy();
     this.allShadowCtrlBuf = null;
+    this.sceneAllInstancesBuf?.destroy();
+    this.sceneAllInstancesBuf = null;
     this.sceneVisibleBuf?.destroy();
     this.sceneVisibleBuf = null;
     this.sceneInstMvpBuf?.destroy();
     this.sceneInstMvpBuf = null;
+    this.sceneShadowInstMvpBuf?.destroy();
+    this.sceneShadowInstMvpBuf = null;
     this.sceneOutTrisBuf?.destroy();
     this.sceneOutTrisBuf = null;
     this.triCullDispatchBuf?.destroy();
     this.triCullDispatchBuf = null;
+    this.mainResetAllBG = null;
+    this.shadowResetAllBG = null;
     this.prepareTriCullBG = null;
     this.triCullBGs = null;
     this.visDrawBG = null;
     for (const g of this.groups) {
       g.streaming.destroy();
       g.clusterMetaBuf.destroy();
-      g.instancesBuf.destroy();
       g.shadowVisibleBuf.destroy();
-      g.shadowInstMvpBuf.destroy();
       g.groupReqBuf.destroy();
       g.pageUseBuf.destroy();
     }
