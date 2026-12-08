@@ -58,6 +58,10 @@ const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
 const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
+
+function cmpVisSortEntry(a: { minD: number }, b: { minD: number }): number {
+  return a.minD - b.minD;
+}
 const MAX_GLOBAL_SHADOW_VIS_CLUSTERS = 65_536; // 2.0 MB unified global shadow visible cluster pool (4 global drawIndirects!)
 const MAX_VIS_ASSET_GROUPS = 63; // 6-bit VisBuffer groupIdPlus1 (1..63; 0 reserved for sky/background)
 const VIS_TILE_GROUP_SLOTS = 64; // 64-lane parallel tile classifier table size
@@ -1809,18 +1813,47 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lookaheadVisWgU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 704, 128);
 
         // Stamp immutable unified-buffer word offsets at byte +1088 (SceneInstUniformSlot.offsets)
-        // in all 3 slices so single-dispatch cull_scene_all / cull_lookahead_all / cull_scene_phase2_all
-        // index allClustersRaw, allPageTable, and allFeedback with 0 per-frame CPU writes!
-        const writeSlotOffsets = (slotByteOff: number) => {
+        // AND immutable per-asset metadata/material uniform constants ONCE at load time across all
+        // 3 slices so fillInstUniforms / fillLookaheadUniforms never rewrite static fields per frame!
+        const isPos15 = ((meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
+        const baseMatFlags = (spec.hasUvs ? 1 : 0) | isPos15 | ((spec.materialClass & 0xff) << 8);
+        const initStaticUniformSlice = (
+          fSlice: Float32Array,
+          uSlice: Uint32Array,
+          slotByteOff: number,
+          isShadowSlice: boolean,
+          isLookaheadSlice: boolean
+        ) => {
+          fSlice[48] = meta.header.aabbMin[0];
+          fSlice[49] = meta.header.aabbMin[1];
+          fSlice[50] = meta.header.aabbMin[2];
+          uSlice[51] = pool.pageStrideWords;
+          fSlice[52] = meta.header.aabbExtent[0];
+          fSlice[53] = meta.header.aabbExtent[1];
+          fSlice[54] = meta.header.aabbExtent[2];
+          uSlice[55] = meta.header.totalClusters;
+          uSlice[60] = list.length;
+          uSlice[61] = pool.groupBitsWordOffset;
+          uSlice[62] = meta.header.totalClusters;
+          uSlice[63] = isLookaheadSlice ? 0 : baseMatFlags;
+          fSlice[64] = spec.albedoTint[0];
+          fSlice[65] = spec.albedoTint[1];
+          fSlice[66] = spec.albedoTint[2];
+          fSlice[67] = spec.triScale;
+          fSlice[68] = spec.roughnessScale;
+          fSlice[69] = isShadowSlice ? 1.0 : 0.0;
+          uSlice[71] = groupIndex;
+          uSlice[107] = 0; // Hi-Z disabled by default (shadow never touches hizInfo)
+          uSlice[111] = globalInstOffset;
           const offU32 = new Uint32Array(allInstUniformArr, slotByteOff + INST_UNIFORM_BYTES, 4);
           offU32[0] = clusterMetaWordOffset;
           offU32[1] = pageTableWordOffset;
           offU32[2] = groupReqWordOffset;
           offU32[3] = pageUseWordOffset;
         };
-        writeSlotOffsets(mainUniformOffset);
-        writeSlotOffsets(shadowUniformOffset);
-        writeSlotOffsets(lookaheadUniformOffset);
+        initStaticUniformSlice(mainUniformF32, mainUniformU32, mainUniformOffset, false, false);
+        initStaticUniformSlice(shadowUniformF32, shadowUniformU32, shadowUniformOffset, true, false);
+        initStaticUniformSlice(lookaheadUniformF32, lookaheadUniformU32, lookaheadUniformOffset, false, true);
 
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
@@ -1913,7 +1946,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       loadedGroups.map((g) => ({
         totalPages: g.meta.header.totalPages,
         totalGroups: g.meta.header.totalGroups,
-      }))
+        reqWordOffset: g.groupReqWordOffset,
+        useWordOffset: g.pageUseWordOffset,
+      })),
+      {
+        ctrlBuffer: this.allMainCtrlBuf!,
+        ctrlSrcOffset: CTRL_GLOBAL_BYTES,
+        ctrlBytes: loadedGroups.length * CTRL_GROUP_BYTES,
+        ctrlGroupStride: CTRL_GROUP_BYTES,
+        statsInGroupOffset: 64,
+        feedbackBuffer: this.sceneAllFeedbackBuf!,
+        feedbackBytes: totalFeedbackWords * 4,
+      }
     );
     this.feedbackSources = loadedGroups.map((g) => ({
       statsBuffer: this.allMainCtrlBuf!,
@@ -2804,6 +2848,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   /** Populates compact GPU lookahead uniforms & per-instance LOD-prefix workgroup cutoffs around lookaheadPos. */
   private fillLookaheadUniforms(
     g: SceneAssetGroup,
+    gi: number,
+    outVisCounts: Uint32Array,
+    outMaxWgX: Uint32Array,
     lookPos: Vec3,
     projScale: number,
     effThreshPx: number,
@@ -2812,7 +2859,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     maxRadius: number,
     frameIndex: number,
     stampLru: boolean
-  ): { visCount: number; maxWgX: number } {
+  ): boolean {
     const f = g.lookaheadUniformF32;
     const u32 = g.lookaheadUniformU32;
     const visU16 = g.lookaheadVisInstU16;
@@ -2829,19 +2876,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const nCuts = cutWg.length;
     const invThresh = projScale / Math.max(effThreshPx, 1e-4);
 
-    const computeLookWgX = (i: number): number => {
-      const o = i * 4;
-      const dist = Math.hypot(sp[o] - lx, sp[o + 1] - ly, sp[o + 2] - lz) - pRads[i];
-      const minDist = dist > 0.08 ? dist : 0.08;
-      const errFactor = (mScales[i] * invThresh) / minDist;
-      for (let k = 0; k < nCuts; k++) {
-        if (cutErr[k] * errFactor <= 0.995) {
-          return cutWg[k] < fullWgX ? cutWg[k] : fullWgX;
-        }
-      }
-      return fullWgX;
-    };
-
     const canCompact = nInst <= 4096 && fullWgX <= 0x7fff;
     const dists = this.instSortDist;
     let visCount = 0;
@@ -2855,10 +2889,22 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else {
       for (let i = 0; i < nInst; i++) {
         const o = i * 4;
-        const dCenter = Math.hypot(sp[o] - lx, sp[o + 1] - ly, sp[o + 2] - lz);
+        const dx = sp[o] - lx;
+        const dy = sp[o + 1] - ly;
+        const dz = sp[o + 2] - lz;
+        const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
         const surfD = dCenter - sp[o + 3];
         if (maxRadius > 0 && surfD > maxRadius) continue;
-        const w = computeLookWgX(i);
+        const dist = dCenter - pRads[i];
+        const minDist = dist > 0.08 ? dist : 0.08;
+        const errFactor = (mScales[i] * invThresh) / minDist;
+        let w = fullWgX;
+        for (let k = 0; k < nCuts; k++) {
+          if (cutErr[k] * errFactor <= 0.995) {
+            w = cutWg[k] < fullWgX ? cutWg[k] : fullWgX;
+            break;
+          }
+        }
         if (w === 0) continue;
         if (visCount < 128) {
           // Maintain nearest-first sorted top-128 list with zero allocations!
@@ -2893,7 +2939,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (visCount === 0 || maxWgX === 0) {
       g.lookaheadUseCompact = false;
-      return { visCount: 0, maxWgX: 0 };
+      outVisCounts[gi] = 0;
+      outMaxWgX[gi] = 0;
+      return false;
     }
     g.lookaheadUseCompact = useCompact === 1;
 
@@ -2903,19 +2951,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[57] = 0;
     u32[58] = stampLru ? 32 : 0;
     u32[59] = MAX_GLOBAL_VIS_CLUSTERS;
-    u32[60] = nInst;
-    u32[61] = g.pool.groupBitsWordOffset;
-    u32[62] = g.meta.header.totalClusters;
-    u32[63] = 0;
     f[68] = prioScale;
-    f[69] = 0.0;
     f[70] = maxLookaheadPrio;
-    u32[71] = g.groupIndex;
     u32[108] = visCount;
     u32[109] = useCompact;
     u32[110] = fullWgX;
-    u32[111] = g.globalInstOffset;
-    return { visCount, maxWgX };
+    outVisCounts[gi] = visCount;
+    outMaxWgX[gi] = maxWgX;
+    return true;
   }
 
   setDirectLookAtCamera(
@@ -3120,6 +3163,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   private fillInstUniforms(
     g: SceneAssetGroup,
+    gi: number,
+    outVisCounts: Uint32Array,
+    outMaxWgX: Uint32Array,
     isShadow: boolean,
     viewProj: Mat4,
     frustumPlanes: Float32Array,
@@ -3137,27 +3183,69 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     hizProjMat: Mat4 = this.prevProjMat,
     curViewMat: Mat4 = hizViewMat,
     curProjMat: Mat4 = hizProjMat
-  ): { visCount: number; maxWgX: number } {
+  ): void {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
     const visU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
     const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
 
-    f.set(viewProj, 0);
-    f.set(frustumPlanes, 16);
-    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
-    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+    // 1. Run CPU frustum visibility FIRST (zero matrix copies or uniform writes for off-screen groups!).
+    const doFrust = (flags & 1) !== 0;
+    const fullWgX = g.totalClusterWgX;
+    const nInst = g.instanceCount;
+    const canTryCompact = nInst <= 4096 && fullWgX <= 0x7fff;
+    const sp = g.instanceWorldSpheres;
 
-    f[48] = g.meta.header.aabbMin[0];
-    f[49] = g.meta.header.aabbMin[1];
-    f[50] = g.meta.header.aabbMin[2];
-    u32[51] = g.pool.pageStrideWords;
+    let useCompact = 0;
+    let visCount = 0;
+    if (!canTryCompact || (!doFrust && nInst > 128)) {
+      useCompact = 0;
+      visCount = nInst;
+    } else if (!doFrust) {
+      useCompact = 1;
+      visCount = nInst;
+      for (let i = 0; i < visCount; i++) visU16[i] = i;
+    } else {
+      useCompact = 1;
+      const p00 = frustumPlanes[0],  p01 = frustumPlanes[1],  p02 = frustumPlanes[2],  p03 = frustumPlanes[3];
+      const p10 = frustumPlanes[4],  p11 = frustumPlanes[5],  p12 = frustumPlanes[6],  p13 = frustumPlanes[7];
+      const p20 = frustumPlanes[8],  p21 = frustumPlanes[9],  p22 = frustumPlanes[10], p23 = frustumPlanes[11];
+      const p30 = frustumPlanes[12], p31 = frustumPlanes[13], p32 = frustumPlanes[14], p33 = frustumPlanes[15];
+      const p40 = frustumPlanes[16], p41 = frustumPlanes[17], p42 = frustumPlanes[18], p43 = frustumPlanes[19];
+      const p50 = frustumPlanes[20], p51 = frustumPlanes[21], p52 = frustumPlanes[22], p53 = frustumPlanes[23];
+      for (let i = 0; i < nInst; i++) {
+        const o = i * 4;
+        const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
+        if (
+          p00 * cx + p01 * cy + p02 * cz + p03 >= rPad &&
+          p10 * cx + p11 * cy + p12 * cz + p13 >= rPad &&
+          p20 * cx + p21 * cy + p22 * cz + p23 >= rPad &&
+          p30 * cx + p31 * cy + p32 * cz + p33 >= rPad &&
+          p40 * cx + p41 * cy + p42 * cz + p43 >= rPad &&
+          p50 * cx + p51 * cy + p52 * cz + p53 >= rPad
+        ) {
+          if (visCount >= 128) {
+            // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
+            useCompact = 0;
+            visCount = nInst;
+            break;
+          }
+          visU16[visCount++] = i;
+        }
+      }
+      if (visCount === 0) {
+        // Completely outside frustum: reset_scene_all only inspects visInstMeta.x == 0u!
+        u32[108] = 0;
+        u32[109] = 1;
+        if (!isShadow) g.mainUseCompact = true;
+        else g.shadowUseCompact = true;
+        outVisCounts[gi] = 0;
+        outMaxWgX[gi] = 0;
+        return;
+      }
+    }
 
-    f[52] = g.meta.header.aabbExtent[0];
-    f[53] = g.meta.header.aabbExtent[1];
-    f[54] = g.meta.header.aabbExtent[2];
-    u32[55] = g.meta.header.totalClusters;
-
+    // 2. Visible group: compute exact conservative per-instance LOD prefix cutoffs (zero closure/GC!).
     const hasBypass = g.pool.hasBypassGroups();
     const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
     // Watertight non-bypassed shadow LOD cap: stop directional shadow refinement at `maxBypassedLod + 1`
@@ -3168,174 +3256,131 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         ? maxBypassedLod + 1
         : 0;
     const activeHasBypass = shadowStopLod > 0 ? false : hasBypass;
+    const effectiveFullWgX = shadowStopLod > 0 ? Math.min(fullWgX, g.maxWgForLod[shadowStopLod]) : fullWgX;
+
+    let maxWgX = effectiveFullWgX;
+    if (useCompact === 1) {
+      const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
+      const cutWg = g.lodCutoffsWgX;
+      const cutErr = g.lodCutoffsMaxErr;
+      const cutMinLod = g.lodCutoffsMinLodBefore;
+      const maxErrBelowBypass =
+        activeHasBypass && maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
+      const bypassCapWgX =
+        activeHasBypass && maxBypassedLod + 1 < 32
+          ? Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1])
+          : effectiveFullWgX;
+      const nCuts = cutWg.length;
+      const pRads = g.instanceParentRadii;
+      const mScales = g.instanceMaxScales;
+      const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
+      const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
+
+      maxWgX = 0;
+      for (let s = 0; s < visCount; s++) {
+        const i = visU16[s];
+        let errFactor: number;
+        if (isShadow) {
+          // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale
+          errFactor = mScales[i] * invThresh;
+        } else {
+          const o = i * 4;
+          const dx = sp[o] - ceX;
+          const dy = sp[o + 1] - ceY;
+          const dz = sp[o + 2] - ceZ;
+          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) - pRads[i];
+          const minDist = dist > 0.08 ? dist : 0.08;
+          errFactor = (mScales[i] * invThresh) / minDist;
+        }
+        const bypassUnreachable = !activeHasBypass || maxErrBelowBypass * errFactor <= 0.995;
+        let packed = -1;
+        for (let k = 0; k < nCuts; k++) {
+          if (cutErr[k] * errFactor <= 0.995) {
+            if (bypassUnreachable || cutMinLod[k] > maxBypassedLod) {
+              packed = cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
+            } else {
+              const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
+              packed = w | 0x8000;
+            }
+            break;
+          }
+        }
+        if (packed < 0) {
+          packed = bypassUnreachable
+            ? bypassCapWgX
+            : activeHasBypass
+              ? effectiveFullWgX | 0x8000
+              : effectiveFullWgX;
+        }
+        visWgU16[s] = packed;
+        const w = packed & 0x7fff;
+        if (w > maxWgX) maxWgX = w;
+      }
+
+      // Front-to-back per-instance insertion sort within every multi-instance asset group (< 0.0005ms, 0 GC!):
+      // near instances append to visibleList first -> maximizes GPU Early-Z rejection inside visPass!
+      if (!isShadow && visCount > 1) {
+        const dists = this.instSortDist;
+        const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
+        for (let k = 0; k < visCount; k++) {
+          const o = visU16[k] * 4;
+          const dx = sp[o] - reX;
+          const dy = sp[o + 1] - reY;
+          const dz = sp[o + 2] - reZ;
+          dists[k] = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+        }
+        for (let k = 1; k < visCount; k++) {
+          const dKey = dists[k];
+          const iKey = visU16[k];
+          const wKey = visWgU16[k];
+          let j = k - 1;
+          while (j >= 0 && dists[j] > dKey) {
+            dists[j + 1] = dists[j];
+            visU16[j + 1] = visU16[j];
+            visWgU16[j + 1] = visWgU16[j];
+            j--;
+          }
+          dists[j + 1] = dKey;
+          visU16[j + 1] = iKey;
+          visWgU16[j + 1] = wKey;
+        }
+      }
+    }
+
+    // 3. Write dynamic per-frame uniforms only for visible groups (static metadata pre-stamped at load!).
+    f.set(viewProj, 0);
+    f.set(frustumPlanes, 16);
+    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
+    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+
     u32[56] = frameIndex;
     u32[57] = visMode;
     u32[58] = flags | (activeHasBypass ? 256 : 0);
     u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
-
-    u32[60] = g.instanceCount;
-    u32[61] = g.pool.groupBitsWordOffset;
-    u32[62] = g.meta.header.totalClusters;
-    const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
-    u32[63] =
-      (g.spec.hasUvs ? 1 : 0) |
-      isPos15 |
-      ((g.spec.materialClass & 0xff) << 8) |
-      ((shadowStopLod & 31) << 16);
-
-    f[64] = g.spec.albedoTint[0];
-    f[65] = g.spec.albedoTint[1];
-    f[66] = g.spec.albedoTint[2];
-    f[67] = g.spec.triScale;
-
-    f[68] = g.spec.roughnessScale;
-    f[69] = isShadow ? 1.0 : 0.0;
+    if (isShadow) {
+      u32[63] = (u32[63] & 0xffff) | ((shadowStopLod & 31) << 16);
+    }
     f[70] = nearPlane;
-    u32[71] = g.groupIndex;
 
-    f.set(hizViewMat, 72);
-    f.set(hizProjMat, 88);
-    u32[104] = targets.hizW0;
-    u32[105] = targets.hizH0;
-    u32[106] = Math.max(0, targets.hizMipCount - 1);
-    u32[107] = !isShadow && useHiZ ? 1 : 0;
-
-    // Compact CPU visible-instance list + exact conservative per-instance LOD prefix cutoff (wgX)!
-    // Supports up to 4096 instances per asset on the fast path whenever <= 128 are simultaneously in the frustum!
-    const doFrust = (flags & 1) !== 0;
-    const fullWgX = g.totalClusterWgX;
-    const effectiveFullWgX = shadowStopLod > 0 ? Math.min(fullWgX, g.maxWgForLod[shadowStopLod]) : fullWgX;
-    const canTryCompact = g.instanceCount <= 4096 && fullWgX <= 0x7fff;
-    const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
-    const canPackBypassBit = canTryCompact;
-    const cutWg = g.lodCutoffsWgX;
-    const cutErr = g.lodCutoffsMaxErr;
-    const cutMinLod = g.lodCutoffsMinLodBefore;
-    const maxErrBelowBypass =
-      activeHasBypass && maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
-    const nCuts = cutWg.length;
-    const sp = g.instanceWorldSpheres;
-    const pRads = g.instanceParentRadii;
-    const mScales = g.instanceMaxScales;
-    const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
-    const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
-
-    // Exact per-instance LOD-level bypass isolation (immune to mixed-LOD workgroup blocks!):
-    // When maxParentErrBelowLod[maxBypassedLod + 1] * errFactor <= 0.995, NO bypassed group (lod <= maxBypassedLod)
-    // is mathematically reachable by this instance -> bit 15 = 0 disables forceMinWgX & isForceRefine cleanly!
-    const computeInstWgXPacked = (i: number): number => {
-      let errFactor: number;
-      if (isShadow) {
-        // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale
-        errFactor = mScales[i] * invThresh;
-      } else {
-        const o = i * 4;
-        const dist = Math.hypot(sp[o] - ceX, sp[o + 1] - ceY, sp[o + 2] - ceZ) - pRads[i];
-        const minDist = dist > 0.08 ? dist : 0.08;
-        errFactor = (mScales[i] * invThresh) / minDist;
-      }
-      const bypassUnreachable =
-        !activeHasBypass || (canPackBypassBit && maxErrBelowBypass * errFactor <= 0.995);
-      for (let k = 0; k < nCuts; k++) {
-        if (cutErr[k] * errFactor <= 0.995) {
-          if (bypassUnreachable || (canPackBypassBit && cutMinLod[k] > maxBypassedLod)) {
-            return cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
-          }
-          const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
-          return canPackBypassBit ? w | 0x8000 : w;
-        }
-      }
-      if (bypassUnreachable) {
-        const w = !activeHasBypass ? effectiveFullWgX : Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1]);
-        return w;
-      }
-      return activeHasBypass && canPackBypassBit ? effectiveFullWgX | 0x8000 : effectiveFullWgX;
-    };
-
-    let useCompact = 0;
-    let visCount = 0;
-    let maxWgX = 0;
-    if (!canTryCompact || (!doFrust && g.instanceCount > 128)) {
-      useCompact = 0;
-      visCount = g.instanceCount;
-      maxWgX = effectiveFullWgX;
-    } else if (!doFrust) {
-      useCompact = 1;
-      visCount = g.instanceCount;
-      for (let i = 0; i < visCount; i++) {
-        visU16[i] = i;
-        const packed = computeInstWgXPacked(i);
-        visWgU16[i] = packed;
-        const w = packed & 0x7fff;
-        if (w > maxWgX) maxWgX = w;
-      }
-    } else {
-      useCompact = 1;
-      const nInst = g.instanceCount;
-      for (let i = 0; i < nInst; i++) {
-        const o = i * 4;
-        const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
-        if (
-          frustumPlanes[0] * cx + frustumPlanes[1] * cy + frustumPlanes[2] * cz + frustumPlanes[3] >= rPad &&
-          frustumPlanes[4] * cx + frustumPlanes[5] * cy + frustumPlanes[6] * cz + frustumPlanes[7] >= rPad &&
-          frustumPlanes[8] * cx + frustumPlanes[9] * cy + frustumPlanes[10] * cz + frustumPlanes[11] >= rPad &&
-          frustumPlanes[12] * cx + frustumPlanes[13] * cy + frustumPlanes[14] * cz + frustumPlanes[15] >= rPad &&
-          frustumPlanes[16] * cx + frustumPlanes[17] * cy + frustumPlanes[18] * cz + frustumPlanes[19] >= rPad &&
-          frustumPlanes[20] * cx + frustumPlanes[21] * cy + frustumPlanes[22] * cz + frustumPlanes[23] >= rPad
-        ) {
-          if (visCount >= 128) {
-            // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
-            useCompact = 0;
-            visCount = nInst;
-            maxWgX = effectiveFullWgX;
-            break;
-          }
-          visU16[visCount] = i;
-          const packed = computeInstWgXPacked(i);
-          visWgU16[visCount] = packed;
-          const w = packed & 0x7fff;
-          if (w > maxWgX) maxWgX = w;
-          visCount++;
-        }
-      }
-    }
-    // Front-to-back per-instance insertion sort within every multi-instance asset group (< 0.0005ms, 0 GC!):
-    // near instances append to visibleList first -> maximizes GPU Early-Z rejection inside visPass!
-    if (!isShadow && useCompact === 1 && visCount > 1) {
-      const dists = this.instSortDist;
-      const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
-      for (let k = 0; k < visCount; k++) {
-        const o = visU16[k] * 4;
-        dists[k] = Math.hypot(sp[o] - reX, sp[o + 1] - reY, sp[o + 2] - reZ) - sp[o + 3];
-      }
-      for (let k = 1; k < visCount; k++) {
-        const dKey = dists[k];
-        const iKey = visU16[k];
-        const wKey = visWgU16[k];
-        let j = k - 1;
-        while (j >= 0 && dists[j] > dKey) {
-          dists[j + 1] = dists[j];
-          visU16[j + 1] = visU16[j];
-          visWgU16[j + 1] = visWgU16[j];
-          j--;
-        }
-        dists[j + 1] = dKey;
-        visU16[j + 1] = iKey;
-        visWgU16[j + 1] = wKey;
-      }
-    }
     if (!isShadow) {
+      f.set(hizViewMat, 72);
+      f.set(hizProjMat, 88);
+      u32[104] = targets.hizW0;
+      u32[105] = targets.hizH0;
+      u32[106] = Math.max(0, targets.hizMipCount - 1);
+      u32[107] = useHiZ ? 1 : 0;
+      f.set(curViewMat, 240);
+      f.set(curProjMat, 256);
       g.mainUseCompact = useCompact === 1;
     } else {
       g.shadowUseCompact = useCompact === 1;
     }
+
     u32[108] = visCount;
     u32[109] = useCompact;
     u32[110] = effectiveFullWgX;
-    u32[111] = g.globalInstOffset;
-    f.set(curViewMat, 240);
-    f.set(curProjMat, 256);
-    return { visCount, maxWgX };
+    outVisCounts[gi] = visCount;
+    outMaxWgX[gi] = maxWgX;
   }
 
   renderFrame(
@@ -3677,8 +3722,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const stampLookLru = !arenaAtCap;
       for (let gi = 0; gi < numGroups; gi++) {
         const g = this.groups[gi];
-        const mr = this.fillInstUniforms(
+        this.fillInstUniforms(
           g,
+          gi,
+          mainVisCounts,
+          mainMaxWgX,
           false,
           camera.viewProjMatrix,
           cullPlanes,
@@ -3697,11 +3745,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           camera.viewMatrix,
           camera.projMatrix
         );
-        mainVisCounts[gi] = mr.visCount;
-        mainMaxWgX[gi] = mr.maxWgX;
         if (shouldUpdateShadow) {
-          const sr = this.fillInstUniforms(
+          this.fillInstUniforms(
             g,
+            gi,
+            shadVisCounts,
+            shadMaxWgX,
             true,
             activeShadowVP,
             this.shadowPlanes,
@@ -3716,24 +3765,26 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             targets,
             false
           );
-          shadVisCounts[gi] = sr.visCount;
-          shadMaxWgX[gi] = sr.maxWgX;
         }
         if (runLookahead) {
-          const lr = this.fillLookaheadUniforms(
-            g,
-            this.lookaheadPos,
-            projScale,
-            effLookThresh,
-            this.lookaheadPrioScale,
-            maxLookPrio,
-            this.lookaheadMaxRadius,
-            this.frameIndex,
-            stampLookLru
-          );
-          lookVisCounts[gi] = lr.visCount;
-          lookMaxWgX[gi] = lr.maxWgX;
-          if (lr.visCount > 0 && lr.maxWgX > 0) anyLookaheadVis = true;
+          if (
+            this.fillLookaheadUniforms(
+              g,
+              gi,
+              lookVisCounts,
+              lookMaxWgX,
+              this.lookaheadPos,
+              projScale,
+              effLookThresh,
+              this.lookaheadPrioScale,
+              maxLookPrio,
+              this.lookaheadMaxRadius,
+              this.frameIndex,
+              stampLookLru
+            )
+          ) {
+            anyLookaheadVis = true;
+          }
         }
       }
       if (shouldUpdateShadow && this.shadowCullAllBGs.length > 0 && this.shadowDepthAllBG && numGroups > 0) {
@@ -3827,16 +3878,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (g.mainUseCompact) {
           // visInstU16 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
           const o = g.mainVisInstU16[0] * 4;
-          minD = Math.hypot(sp[o] - eyeX, sp[o + 1] - eyeY, sp[o + 2] - eyeZ) - sp[o + 3];
+          const dx = sp[o] - eyeX, dy = sp[o + 1] - eyeY, dz = sp[o + 2] - eyeZ;
+          minD = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
         } else {
           for (let i = 0; i < sp.length; i += 4) {
-            const d = Math.hypot(sp[i] - eyeX, sp[i + 1] - eyeY, sp[i + 2] - eyeZ) - sp[i + 3];
+            const dx = sp[i] - eyeX, dy = sp[i + 1] - eyeY, dz = sp[i + 2] - eyeZ;
+            const d = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[i + 3];
             if (d < minD) minD = d;
           }
         }
         entry.minD = minD;
       }
-      sortedVisGroups.sort((a, b) => a.minD - b.minD);
+      sortedVisGroups.sort(cmpVisSortEntry);
 
       // Update per-triangle compute culling parameters (32 bytes)
       this.triCullParamF32[0] = width;
