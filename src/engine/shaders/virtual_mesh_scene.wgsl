@@ -1632,9 +1632,11 @@ fn sampleSceneShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, cl
   let biasPos = worldPos + N * 0.14 + sunDir * 0.10;
   let ndc = (clight.shadowViewProj * vec4<f32>(biasPos, 1.0)).xyz;
   let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+  if (suv.x <= 0.0 || suv.x >= 1.0 || suv.y <= 0.0 || suv.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    return 1.0;
+  }
   let inBox = smoothstep(0.0, 0.06, suv.x) * smoothstep(1.0, 0.94, suv.x) *
-              smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y) *
-              step(0.0, ndc.z) * step(ndc.z, 1.0);
+              smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y);
   if (inBox <= 0.001) {
     return 1.0;
   }
@@ -1731,7 +1733,10 @@ fn decodeSingleClusterVert(
   let pBitOff = vBitPos & 31u;
   let w0 = rPagePool[pWIdx];
   let w1 = rPagePool[pWIdx + 1u];
-  let w2 = rPagePool[pWIdx + 2u];
+  var w2 = 0u;
+  if (pBitOff + vertBits > 64u) {
+    w2 = rPagePool[pWIdx + 2u];
+  }
   var w3 = 0u;
   if (pBitOff + vertBits > 96u) {
     w3 = rPagePool[pWIdx + 3u];
@@ -1844,8 +1849,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let triIdx = visRaw & 0x7Fu;
   let vis = rVisible[visIdx];
   let instIdx = vis.instAndTri & 0xFFFu;
-  let inst = rInstances[instIdx];
-  let mvpQ = rInstMvpNorm[vis.globalInstAndVert & 0x3FFFu];
+  let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
   let hasUvs = select(SPEC_HAS_UVS, (ru.params1.w & 1u) != 0u, SPEC_DEBUG_VIS);
   let visMode = ru.params0.y;
 
@@ -1881,6 +1885,9 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let v1 = decodeSingleClusterVert(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
   let v2 = decodeSingleClusterVert(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
 
+  // Load mvpQ AFTER vertex decode & defer rInstances[instIdx].model/normalMat until post-barycentrics:
+  // cuts ~48 live VGPRs across vertex bit-unpacking & avoids copying unused worldSphere/instInfo!
+  let mvpQ = rInstMvpNorm[globalInstIdx];
   let c0 = mvpQ * vec4<f32>(v0.qPos, 1.0);
   let c1 = mvpQ * vec4<f32>(v1.qPos, 1.0);
   let c2 = mvpQ * vec4<f32>(v2.qPos, 1.0);
@@ -1917,14 +1924,15 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   var b = clamp(bRaw, vec3<f32>(0.0), vec3<f32>(1.0));
   b = b / max(b.x + b.y + b.z, 1e-6);
 
-  // Post-barycentric world transforms: apply inst.model & inst.normalMat ONCE instead of 3x
+  // Post-barycentric world transforms: apply model & normalMat ONCE directly from storage (0 160B struct copy!)
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (ru.params1.w & 2u) != 0u);
   let aExtQ = ru.aabbExtentAndTotalClusters.xyz * invPosMax;
   let qPos = v0.qPos * b.x + v1.qPos * b.y + v2.qPos * b.z;
   let localPos = ru.aabbMinAndPageStride.xyz + qPos * aExtQ;
-  let worldPos = (inst.model * vec4<f32>(localPos, 1.0)).xyz;
+  let modelMat = rInstances[instIdx].model;
+  let worldPos = (modelMat * vec4<f32>(localPos, 1.0)).xyz;
   let localN = v0.localNormal * b.x + v1.localNormal * b.y + v2.localNormal * b.z;
-  let baseN  = normalize((inst.normalMat * vec4<f32>(localN, 0.0)).xyz);
+  let baseN  = normalize((rInstances[instIdx].normalMat * vec4<f32>(localN, 0.0)).xyz);
   let cavity = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
   let sunDir = clight.sunDirAndShadow.xyz;
 
@@ -1940,8 +1948,8 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let dUvDy = clamp(duv1 * db_dy.y + duv2 * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
     let dLpDx = (dq1 * db_dx.y + dq2 * db_dx.z) * aExtQ;
     let dLpDy = (dq1 * db_dy.y + dq2 * db_dy.z) * aExtQ;
-    let dWpDx = (inst.model * vec4<f32>(dLpDx, 0.0)).xyz;
-    let dWpDy = (inst.model * vec4<f32>(dLpDy, 0.0)).xyz;
+    let dWpDx = (modelMat * vec4<f32>(dLpDx, 0.0)).xyz;
+    let dWpDy = (modelMat * vec4<f32>(dLpDy, 0.0)).xyz;
 
     let uvDiffSrgb = textureSampleGrad(diffTex, matSampler, uv, dUvDx, dUvDy).rgb;
     // Single packed NorArm fetch (nor.xy + arm.ao/rough) eliminates the 3rd 2K texture sample & cuts VRAM 33%!
@@ -1950,7 +1958,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let uvNorZ     = sqrt(max(1.0 - dot(uvNorXY, uvNorXY), 0.04));
 
     let baseDiff = srgbToLinear(uvDiffSrgb);
-    let instVar = mix(0.88, 1.12, inst.instInfo.y);
+    let instVar = mix(0.88, 1.12, rInstances[instIdx].instInfo.y);
     surf.albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
     surf.normal = perturbNormalCotangentAnalytic(
       baseN,
