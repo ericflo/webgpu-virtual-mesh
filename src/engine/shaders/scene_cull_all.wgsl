@@ -880,3 +880,149 @@ fn cull_scene_phase2_all(
     }
   }
 }
+
+// Unified Single-Dispatch Shadow Map Culling across ALL compact asset groups (0 inter-group barriers!)
+// Writes directly into a single global sceneShadowVisibleBuf using the 4 tight indirect-draw buckets
+// in allCtrl.groups[0] so the entire directional shadow pass renders in 4 drawIndirect calls total!
+@compute @workgroup_size(64)
+fn cull_shadow_all(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let workWord = cullWork[wid.x >> 2u][wid.x & 3u];
+  let groupIdx = workWord >> 26u;
+  let visSlot = (workWord >> 19u) & 127u;
+  let localWgX = workWord & 0x7FFFFu;
+  let cid = localWgX * 64u + lid.x;
+
+  let params1 = allUniforms[groupIdx].u.params1;
+  let totalClusters = params1.z;
+  if (cid >= totalClusters) { return; }
+
+  let instIdx = getVisInstIdx(groupIdx, visSlot);
+  let globalInstIdx = allUniforms[groupIdx].u.visInstMeta.w + instIdx;
+  let flags = allUniforms[groupIdx].u.params0.z;
+  let offsets = allUniforms[groupIdx].offsets;
+  let cmOff = offsets.x;
+  let ptOff = offsets.y;
+  let groupBitsWordOff = params1.y;
+
+  let model = allInstances[globalInstIdx].model;
+  let sc = allInstances[globalInstIdx].instInfo.x;
+  let errorThreshold = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
+  let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
+
+  let hotBase = cmOff + cid * 6u;
+  let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
+  let lodAndGroup = allClustersRaw[hotBase + 5u];
+  let ownLod = lodAndGroup & 0xFFu;
+  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
+  let shadowStopLod = (params1.w >> 16u) & 31u;
+  let rawMaxWgX = getVisInstMaxWgX(groupIdx, visSlot);
+  let hasBypass = ((flags & 256u) != 0u) && ((rawMaxWgX & 0x8000u) != 0u);
+
+  // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale (0 sphere loads!)
+  var parentErrPx: f32;
+  if (parentErrRaw > 1e20) {
+    parentErrPx = 1e20;
+  } else if (parentErrRaw < 0.0) {
+    parentErrPx = 0.0;
+  } else {
+    parentErrPx = parentErrRaw * sc * projScale;
+  }
+  if (parentErrPx <= errorThreshold) {
+    if (!hasBypass || !isForceRefine(ptOff, groupBitsWordOff, ownGroupId)) { return; }
+  }
+
+  let coldBase = cmOff + totalClusters * 6u + cid * 14u;
+  let pageId = allClustersRaw[coldBase + 10u] & 0xFFFFu;
+  let slot = allPageTable[ptOff + pageId];
+  let ownGrpReady = isGroupReady(ptOff, groupBitsWordOff, ownGroupId);
+  if (slot == PAGE_NOT_RESIDENT || !ownGrpReady) { return; }
+
+  let childGroupId = allClustersRaw[coldBase + 11u];
+  let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
+  var ownErrPx: f32;
+  if (ownErrRaw < 0.0) {
+    ownErrPx = 0.0;
+  } else if (ownErrRaw > 1e20) {
+    ownErrPx = 1e20;
+  } else {
+    ownErrPx = ownErrRaw * sc * projScale;
+  }
+  let wantsFiner =
+    (childGroupId != INVALID_GROUP) &&
+    (shadowStopLod == 0u || ownLod > shadowStopLod) &&
+    ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId)));
+  if (wantsFiner && isGroupReady(ptOff, groupBitsWordOff, childGroupId)) { return; }
+
+  let cullSphere = vec4<f32>(
+    bitcast<f32>(allClustersRaw[coldBase + 0u]),
+    bitcast<f32>(allClustersRaw[coldBase + 1u]),
+    bitcast<f32>(allClustersRaw[coldBase + 2u]),
+    bitcast<f32>(allClustersRaw[coldBase + 3u])
+  );
+  let wCullSphere = transformSphereMat(cullSphere, model, sc);
+  if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) { return; }
+
+  let clusterDataOff = allClustersRaw[coldBase + 12u];
+  let vertCountTriCnt = allClustersRaw[coldBase + 13u];
+  let vertCnt = vertCountTriCnt & 0xFFFFu;
+  let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
+  let maxVis = allUniforms[groupIdx].u.params0.w;
+
+  let b0Cap = maxVis >> 4u;
+  let b1Base = b0Cap;
+  let b1Cap = (maxVis * 3u) >> 4u;
+  let b2Base = maxVis >> 2u;
+  let b2Cap = (maxVis * 5u) >> 4u;
+  let b3Base = b2Base + b2Cap;
+  let b3Cap = maxVis - b3Base;
+
+  var visIdx = maxVis;
+  if (triCnt <= 48u) {
+    let li = atomicAdd(&allCtrl.groups[0].b0InstanceCount, 1u);
+    if (li < b0Cap) { visIdx = li; }
+  } else if (triCnt <= 84u) {
+    let li = atomicAdd(&allCtrl.groups[0].b1InstanceCount, 1u);
+    if (li < b1Cap) { visIdx = b1Base + li; }
+  } else if (triCnt <= 112u) {
+    let li = atomicAdd(&allCtrl.groups[0].b2InstanceCount, 1u);
+    if (li < b2Cap) { visIdx = b2Base + li; }
+  } else {
+    let li = atomicAdd(&allCtrl.groups[0].b3InstanceCount, 1u);
+    if (li < b3Cap) { visIdx = b3Base + li; }
+  }
+
+  if (visIdx < maxVis) {
+    let pageStrideWords = bitcast<u32>(allUniforms[groupIdx].u.aabbMinAndPageStride.w);
+    let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
+    let hasUvs = (params1.w & 1u) != 0u;
+    let h0 = cPagePool[clusterBaseWord + 0u];
+    let h1 = cPagePool[clusterBaseWord + 1u];
+    let h2 = cPagePool[clusterBaseWord + 2u];
+    var bu = 0u;
+    var bv = 0u;
+    if (hasUvs) {
+      let h4 = cPagePool[clusterBaseWord + 4u];
+      bu = h4 & 31u;
+      bv = (h4 >> 5u) & 31u;
+    }
+    let bx = (h1 >> 16u) & 31u;
+    let by = (h1 >> 21u) & 31u;
+    let bz = (h1 >> 26u) & 31u;
+    let vertBits = bx + by + bz + select(22u, 16u, hasUvs) + bu + bv;
+    let h2Packed = (h2 & 0xFFFF00FFu) | ((vertBits & 0xFFu) << 8u);
+    let dataBaseWord = clusterBaseWord + select(3u, 5u, hasUvs);
+    visibleList[visIdx] = VisibleInstCluster(
+      cid,
+      ((bu & 31u) << 23u) | ((vertCnt & 511u) << 14u) | (globalInstIdx & 0x3FFFu),
+      ((bv & 31u) << 25u) | ((triCnt & 0xFFu) << 12u) | (instIdx & 0xFFFu),
+      dataBaseWord,
+      h0,
+      h1,
+      h2Packed,
+      0u
+    );
+  }
+}

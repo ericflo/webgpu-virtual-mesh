@@ -58,6 +58,7 @@ const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
 const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
+const MAX_GLOBAL_SHADOW_VIS_CLUSTERS = 65_536; // 2.0 MB unified global shadow visible cluster pool (4 global drawIndirects!)
 const MAX_VIS_ASSET_GROUPS = 63; // 6-bit VisBuffer groupIdPlus1 (1..63; 0 reserved for sky/background)
 const VIS_TILE_GROUP_SLOTS = 64; // 64-lane parallel tile classifier table size
 const TARGET_MAX_GLOBAL_SURV_TRIS = 8_388_608; // up to 64 MB surviving triangle list (zero overflow on 4K/HiDPI transitions!)
@@ -65,8 +66,10 @@ const CULL_WORK_CHUNK_WGS = 16_384; // 65,536 B / 4 B: exact WebGPU 1.0 Core max
 const CULL_WORK_CHUNK_BYTES = CULL_WORK_CHUNK_WGS * 4;
 const CULL_WORK_MAIN_CHUNKS = 4; // up to 65,536 packed main-cull workgroups (4.19M cluster-instance evals)
 const CULL_WORK_LOOK_CHUNKS = 2; // up to 32,768 packed lookahead-cull workgroups
+const CULL_WORK_SHAD_CHUNKS = 4; // up to 65,536 packed shadow-cull workgroups
 const MAX_MAIN_CULL_WGS = CULL_WORK_MAIN_CHUNKS * CULL_WORK_CHUNK_WGS;
 const MAX_LOOK_CULL_WGS = CULL_WORK_LOOK_CHUNKS * CULL_WORK_CHUNK_WGS;
+const MAX_SHAD_CULL_WGS = CULL_WORK_SHAD_CHUNKS * CULL_WORK_CHUNK_WGS;
 
 interface SceneAssetGroup {
   groupIndex: number;
@@ -99,6 +102,7 @@ interface SceneAssetGroup {
   shadowUniformU32: Uint32Array;
   shadowVisInstU16: Uint16Array;
   shadowVisWgU16: Uint16Array;
+  shadowUseCompact: boolean;
   shadowVisibleBuf: GPUBuffer;
   // GPU lookahead prefetch uniform slice (3rd slice in coalesced allInstUniformBuf!)
   lookaheadUniformOffset: number;
@@ -389,9 +393,11 @@ export class VirtualMeshSceneRenderer {
   private cullWorkBuf: GPUBuffer | null = null;
   private mainCullWorkU32 = new Uint32Array(MAX_MAIN_CULL_WGS);
   private lookCullWorkU32 = new Uint32Array(MAX_LOOK_CULL_WGS);
+  private shadCullWorkU32 = new Uint32Array(MAX_SHAD_CULL_WGS);
   private mainFallbackGroupsScratch: SceneAssetGroup[] = [];
   private lookFallbackGroupsScratch: SceneAssetGroup[] = [];
   private sceneVisibleBuf: GPUBuffer | null = null;
+  private sceneShadowVisibleBuf: GPUBuffer | null = null;
   private sceneInstMvpBuf: GPUBuffer | null = null;
   private sceneShadowInstMvpBuf: GPUBuffer | null = null;
   private sceneOutTrisBuf: GPUBuffer | null = null;
@@ -400,6 +406,8 @@ export class VirtualMeshSceneRenderer {
   private shadowResetAllBG: GPUBindGroup | null = null;
   private mainCullAllBGs: GPUBindGroup[] = [];
   private lookCullAllBGs: GPUBindGroup[] = [];
+  private shadowCullAllBGs: GPUBindGroup[] = [];
+  private shadowDepthAllBG: GPUBindGroup | null = null;
   private prepareTriCullBG: GPUBindGroup | null = null;
   private triCullBGs: [GPUBindGroup, GPUBindGroup] | null = null;
   private visDrawBG: GPUBindGroup | null = null;
@@ -466,6 +474,7 @@ export class VirtualMeshSceneRenderer {
   private cullAllPipeline!: GPUComputePipeline;
   private cullLookaheadAllPipeline!: GPUComputePipeline;
   private cullPhase2AllPipeline!: GPUComputePipeline;
+  private cullShadowAllPipeline!: GPUComputePipeline;
   private cullPipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
@@ -1016,6 +1025,11 @@ export class VirtualMeshSceneRenderer {
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_phase2_all' },
     });
+    this.cullShadowAllPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-shadow-all',
+      layout: cullAllLayout,
+      compute: { module: cullAllMod, entryPoint: 'cull_shadow_all' },
+    });
     this.cullPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull',
       layout: computeLayout,
@@ -1533,12 +1547,17 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
     this.cullWorkBuf = this.device.createBuffer({
       label: 'vgm-scene-cull-work',
-      size: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS) * CULL_WORK_CHUNK_BYTES,
+      size: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS + CULL_WORK_SHAD_CHUNKS) * CULL_WORK_CHUNK_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.sceneVisibleBuf = this.device.createBuffer({
       label: 'vgm-scene-global-visible',
       size: MAX_GLOBAL_VIS_CLUSTERS * 32,
+      usage: GPUBufferUsage.STORAGE,
+    });
+    this.sceneShadowVisibleBuf = this.device.createBuffer({
+      label: 'vgm-scene-global-shadow-visible',
+      size: MAX_GLOBAL_SHADOW_VIS_CLUSTERS * 32,
       usage: GPUBufferUsage.STORAGE,
     });
     this.sceneInstMvpBuf = this.device.createBuffer({
@@ -1843,6 +1862,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           shadowUniformU32,
           shadowVisInstU16,
           shadowVisWgU16,
+          shadowUseCompact: false,
           shadowVisibleBuf,
           lookaheadUniformOffset,
           lookaheadUniformF32,
@@ -1931,6 +1951,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       !this.sceneAllFeedbackBuf ||
       !this.cullWorkBuf ||
       !this.sceneVisibleBuf ||
+      !this.sceneShadowVisibleBuf ||
       !this.sceneInstMvpBuf ||
       !this.sceneShadowInstMvpBuf ||
       !this.sceneOutTrisBuf ||
@@ -1942,6 +1963,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.shadowResetAllBG = null;
       this.mainCullAllBGs = [];
       this.lookCullAllBGs = [];
+      this.shadowCullAllBGs = [];
+      this.shadowDepthAllBG = null;
       this.visDrawBG = null;
       this.prepareTriCullBG = null;
       this.triCullBGs = null;
@@ -2023,6 +2046,43 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         })
       );
     }
+    this.shadowCullAllBGs = [];
+    for (let c = 0; c < CULL_WORK_SHAD_CHUNKS; c++) {
+      this.shadowCullAllBGs.push(
+        this.device.createBindGroup({
+          label: `vgm-scene-cull-all-shad-bg-${c}`,
+          layout: this.cullAllBGL,
+          entries: [
+            {
+              binding: 0,
+              resource: {
+                buffer: this.cullWorkBuf,
+                offset: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS + c) * CULL_WORK_CHUNK_BYTES,
+                size: CULL_WORK_CHUNK_BYTES,
+              },
+            },
+            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes, size: sliceBytes } },
+            { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
+            { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
+            { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
+            { binding: 5, resource: { buffer: this.sceneShadowVisibleBuf } },
+            { binding: 6, resource: { buffer: this.allShadowCtrlBuf } },
+            { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
+            { binding: 8, resource: { buffer: pagePoolBuffer } },
+          ],
+        })
+      );
+    }
+    this.shadowDepthAllBG = this.device.createBindGroup({
+      label: 'vgm-scene-global-shadow-depth-bg',
+      layout: this.depthAssetBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes, size: INST_UNIFORM_BYTES } },
+        { binding: 2, resource: { buffer: this.sceneShadowVisibleBuf } },
+        { binding: 3, resource: { buffer: pagePoolBuffer } },
+        { binding: 11, resource: { buffer: this.sceneShadowInstMvpBuf } },
+      ],
+    });
     this.visDrawBG = this.device.createBindGroup({
       label: 'vgm-scene-global-vis-draw-bg',
       layout: this.visDrawBGL,
@@ -3266,6 +3326,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (!isShadow) {
       g.mainUseCompact = useCompact === 1;
+    } else {
+      g.shadowUseCompact = useCompact === 1;
     }
     u32[108] = visCount;
     u32[109] = useCompact;
@@ -3578,6 +3640,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let tsMask = 0;
     let totalMainWgs = 0;
+    let totalShadWgs = 0;
+    let useUnifiedShadow = false;
     const mainFallbackGroups = this.mainFallbackGroupsScratch;
     mainFallbackGroups.length = 0;
     if (!skipStaticCull) {
@@ -3670,6 +3734,58 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           lookVisCounts[gi] = lr.visCount;
           lookMaxWgX[gi] = lr.maxWgX;
           if (lr.visCount > 0 && lr.maxWgX > 0) anyLookaheadVis = true;
+        }
+      }
+      if (shouldUpdateShadow && this.shadowCullAllBGs.length > 0 && this.shadowDepthAllBG && numGroups > 0) {
+        const shadWork = this.shadCullWorkU32;
+        let allCompactFit = true;
+        for (let gi = 0; gi < numGroups; gi++) {
+          const svc = shadVisCounts[gi];
+          const swg = shadMaxWgX[gi];
+          if (svc === 0 || swg === 0) continue;
+          const g = this.groups[gi];
+          if (!g.shadowUseCompact) {
+            allCompactFit = false;
+            break;
+          }
+          const visWg = g.shadowVisWgU16;
+          let groupWgs = 0;
+          for (let s = 0; s < svc; s++) {
+            groupWgs += visWg[s] & 0x7fff;
+          }
+          if (totalShadWgs + groupWgs > MAX_SHAD_CULL_WGS) {
+            allCompactFit = false;
+            break;
+          }
+          const grpBits = (gi & 63) << 26;
+          for (let s = 0; s < svc; s++) {
+            const wCount = visWg[s] & 0x7fff;
+            const baseBits = grpBits | ((s & 127) << 19);
+            for (let w = 0; w < wCount; w++) {
+              shadWork[totalShadWgs++] = baseBits | w;
+            }
+          }
+        }
+        if (allCompactFit) {
+          useUnifiedShadow = true;
+          this.groups[0].shadowUniformU32[59] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
+          for (let gi = 1; gi < numGroups; gi++) {
+            if (shadVisCounts[gi] > 0) {
+              this.groups[gi].shadowUniformU32[59] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
+            }
+          }
+          if (totalShadWgs > 0 && this.cullWorkBuf) {
+            uploadedBytes += totalShadWgs * 4;
+            this.device.queue.writeBuffer(
+              this.cullWorkBuf,
+              (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS) * CULL_WORK_CHUNK_BYTES,
+              shadWork,
+              0,
+              totalShadWgs
+            );
+          }
+        } else {
+          totalShadWgs = 0;
         }
       }
       const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
@@ -3896,13 +4012,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       if (shouldUpdateShadow) {
-        cullPass.setPipeline(this.cullPipeline);
-        for (const g of this.groups) {
-          const svc = shadVisCounts[g.groupIndex];
-          const swg = shadMaxWgX[g.groupIndex];
-          if (svc > 0 && swg > 0) {
-            cullPass.setBindGroup(0, g.shadowComputeBG);
-            cullPass.dispatchWorkgroups(swg, svc, 1);
+        if (useUnifiedShadow) {
+          if (totalShadWgs > 0) {
+            cullPass.setPipeline(this.cullShadowAllPipeline);
+            for (let offset = 0, c = 0; offset < totalShadWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
+              const count = Math.min(CULL_WORK_CHUNK_WGS, totalShadWgs - offset);
+              cullPass.setBindGroup(0, this.shadowCullAllBGs[c]);
+              cullPass.dispatchWorkgroups(count);
+            }
+          }
+        } else {
+          cullPass.setPipeline(this.cullPipeline);
+          for (const g of this.groups) {
+            const svc = shadVisCounts[g.groupIndex];
+            const swg = shadMaxWgX[g.groupIndex];
+            if (svc > 0 && swg > 0) {
+              cullPass.setBindGroup(0, g.shadowComputeBG);
+              cullPass.dispatchWorkgroups(swg, svc, 1);
+            }
           }
         }
       }
@@ -3953,13 +4080,23 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       });
       if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
       shadowPass.setPipeline(this.shadowDepthPipeline);
-      for (const g of this.groups) {
-        if (shadVisCounts[g.groupIndex] === 0) continue;
-        const ctrlBase = CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES;
-        shadowPass.setBindGroup(0, g.shadowDepthBG);
-        const buckets = g.shadowBucketOffsets;
-        for (let bi = 0; bi < buckets.length; bi++) {
-          shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + buckets[bi]);
+      if (useUnifiedShadow && this.shadowDepthAllBG) {
+        if (totalShadWgs > 0) {
+          shadowPass.setBindGroup(0, this.shadowDepthAllBG);
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, CTRL_GLOBAL_BYTES + 0);
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, CTRL_GLOBAL_BYTES + 16);
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, CTRL_GLOBAL_BYTES + 32);
+          shadowPass.drawIndirect(this.allShadowCtrlBuf!, CTRL_GLOBAL_BYTES + 48);
+        }
+      } else {
+        for (const g of this.groups) {
+          if (shadVisCounts[g.groupIndex] === 0) continue;
+          const ctrlBase = CTRL_GLOBAL_BYTES + g.groupIndex * CTRL_GROUP_BYTES;
+          shadowPass.setBindGroup(0, g.shadowDepthBG);
+          const buckets = g.shadowBucketOffsets;
+          for (let bi = 0; bi < buckets.length; bi++) {
+            shadowPass.drawIndirect(this.allShadowCtrlBuf!, ctrlBase + buckets[bi]);
+          }
         }
       }
       if (this.overlayHooks?.renderShadowPass) {
@@ -4640,6 +4777,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.cullWorkBuf = null;
     this.sceneVisibleBuf?.destroy();
     this.sceneVisibleBuf = null;
+    this.sceneShadowVisibleBuf?.destroy();
+    this.sceneShadowVisibleBuf = null;
     this.sceneInstMvpBuf?.destroy();
     this.sceneInstMvpBuf = null;
     this.sceneShadowInstMvpBuf?.destroy();
@@ -4652,6 +4791,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.shadowResetAllBG = null;
     this.mainCullAllBGs = [];
     this.lookCullAllBGs = [];
+    this.shadowCullAllBGs = [];
+    this.shadowDepthAllBG = null;
     this.prepareTriCullBG = null;
     this.triCullBGs = null;
     this.visDrawBG = null;
