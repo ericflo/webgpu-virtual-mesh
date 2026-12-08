@@ -1509,9 +1509,16 @@ fn hash22(pIn: vec2<f32>) -> vec2<f32> {
 }
 
 fn simplexGrad2(ix: i32, iy: i32) -> vec2<f32> {
-  let h = pcg2d(vec2<u32>(bitcast<u32>(ix), bitcast<u32>(iy)));
-  let ang = f32(h.x >> 8u) * (6.28318530718 / 16777216.0);
-  return vec2<f32>(cos(ang), sin(ang));
+  // Exact 16-sector midpoint unit circle matching pcg2d angle within +/-11.25 deg (ZERO cos/sin SFU ops!)
+  let s = pcg2d(vec2<u32>(bitcast<u32>(ix), bitcast<u32>(iy))).x >> 28u;
+  let q = s >> 2u;
+  let k = s & 3u;
+  let idx = select(k, 3u - k, (q & 1u) != 0u);
+  let cx = select(select(0.9807853, 0.8314696, idx == 1u), select(0.5555702, 0.1950903, idx == 3u), idx >= 2u);
+  let cy = select(select(0.1950903, 0.5555702, idx == 1u), select(0.8314696, 0.9807853, idx == 3u), idx >= 2u);
+  let sx = select(1.0, -1.0, q == 1u || q == 2u);
+  let sy = select(1.0, -1.0, q >= 2u);
+  return vec2<f32>(cx * sx, cy * sy);
 }
 
 // Isotropic C2-continuous 2D Simplex Gradient Noise with EXACT analytic derivatives!
@@ -1546,8 +1553,25 @@ fn snoise2Grad(p: vec2<f32>) -> vec3<f32> {
   return vec3<f32>(clamp(0.5 + 35.0 * n, 0.0, 1.0), grad * 35.0);
 }
 
+// Scalar-only C2 2D Simplex Noise (skips t3 and 2D analytical derivative ALU!)
 fn vnoise2(p: vec2<f32>) -> f32 {
-  return snoise2Grad(p).x;
+  const K1 = 0.3660254037844386;
+  const K2 = 0.2113248654051871;
+  let i = floor(p + (p.x + p.y) * K1);
+  let a = p - i + (i.x + i.y) * K2;
+  let o = select(vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 0.0), a.x > a.y);
+  let b = a - o + vec2<f32>(K2);
+  let c = a - vec2<f32>(1.0 - 2.0 * K2);
+  let i0 = vec2<i32>(i32(i.x), i32(i.y));
+  let io = vec2<i32>(i32(o.x), i32(o.y));
+  let g0 = simplexGrad2(i0.x, i0.y);
+  let g1 = simplexGrad2(i0.x + io.x, i0.y + io.y);
+  let g2 = simplexGrad2(i0.x + 1, i0.y + 1);
+  let t = max(vec3<f32>(0.5) - vec3<f32>(dot(a, a), dot(b, b), dot(c, c)), vec3<f32>(0.0));
+  let t2 = t * t;
+  let t4 = t2 * t2;
+  let m = vec3<f32>(dot(g0, a), dot(g1, b), dot(g2, c));
+  return clamp(0.5 + 35.0 * dot(t4, m), 0.0, 1.0);
 }
 
 fn fbm2(pIn: vec2<f32>) -> f32 {
@@ -1556,7 +1580,7 @@ fn fbm2(pIn: vec2<f32>) -> f32 {
   var a = 0.5;
   let rot = mat2x2<f32>(1.60, 1.20, -1.20, 1.60);
   for (var i = 0; i < 4; i = i + 1) {
-    v += a * snoise2Grad(p).x;
+    v += a * vnoise2(p);
     p = rot * p + vec2<f32>(17.3, -23.7);
     a *= 0.5;
   }
