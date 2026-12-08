@@ -42,6 +42,7 @@ fn classify_vis_tiles(
   let dims = textureDimensions(visTex, 0);
   let px = wid.x * 8u + lid.x;
   let py = wid.y * 8u + lid.y;
+  // __VGM_SUBGROUP_VOTE_START__
   if (px < dims.x && py < dims.y) {
     let v = textureLoad(visTex, vec2<i32>(i32(px), i32(py)), 0).r;
     if (v != 0u) {
@@ -51,6 +52,7 @@ fn classify_vis_tiles(
       }
     }
   }
+  // __VGM_SUBGROUP_VOTE_END__
   workgroupBarrier();
 
   // Parallel 64-lane tile emission: lanes 0..63 each test their own asset bit in 1 cycle!

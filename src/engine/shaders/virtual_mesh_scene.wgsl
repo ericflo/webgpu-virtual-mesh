@@ -956,7 +956,9 @@ fn cull_scene(
 
   if (!isShadow) {
     // Unified flat visible cluster list across all assets -> feeds 1-dispatch GPU tri_cull_scene!
+    // __VGM_SUBGROUP_CULL_ALLOC_P1_START__
     let gi = atomicAdd(&allCtrl.global.totalVisClusters, 1u);
+    // __VGM_SUBGROUP_CULL_ALLOC_P1_END__
     if (gi < maxVis) { visIdx = gi; }
   } else {
     // Shadow pass keeps compact 4-bucket drawIndirect directly per asset
@@ -1020,11 +1022,13 @@ fn cull_scene(
       uvMin
     );
     if (recordStats) {
+      // __VGM_SUBGROUP_CULL_STATS_P1_START__
       atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, 1u);
       atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, triCnt);
       if (isFallback) {
         atomicAdd(&allCtrl.groups[groupIdx].fallbackClusters, 1u);
       }
+      // __VGM_SUBGROUP_CULL_STATS_P1_END__
     }
   }
 }
@@ -1199,7 +1203,9 @@ fn cull_scene_phase2(
   let vertCnt = vertCountTriCnt & 0xFFFFu;
   let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
   let maxVis = u.params0.w;
+  // __VGM_SUBGROUP_CULL_ALLOC_P2_START__
   let gi = atomicAdd(&allCtrl.global.totalVisClusters, 1u);
+  // __VGM_SUBGROUP_CULL_ALLOC_P2_END__
   if (gi < maxVis) {
     let pageStrideWords = bitcast<u32>(u.aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
@@ -1235,11 +1241,13 @@ fn cull_scene_phase2(
       uvMin
     );
     if (recordStats) {
+      // __VGM_SUBGROUP_CULL_STATS_P2_START__
       atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, 1u);
       atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, triCnt);
       if (isFallback) {
         atomicAdd(&allCtrl.groups[groupIdx].fallbackClusters, 1u);
       }
+      // __VGM_SUBGROUP_CULL_STATS_P2_END__
     }
   }
 }

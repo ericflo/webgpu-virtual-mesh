@@ -262,6 +262,10 @@ export class VirtualMeshRenderer {
     if (adapter.features.has('rg11b10ufloat-renderable')) {
       requiredFeatures.push('rg11b10ufloat-renderable');
     }
+    const subgroupsFeature = 'subgroups' as GPUFeatureName;
+    if (adapter.features.has(subgroupsFeature)) {
+      requiredFeatures.push(subgroupsFeature);
+    }
 
     const requiredLimits: Record<string, number> = {
       maxStorageBufferBindingSize: Math.min(

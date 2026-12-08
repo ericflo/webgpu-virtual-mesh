@@ -543,9 +543,107 @@ export class VirtualMeshSceneRenderer {
     const materialHooksWgsl = this.scene.shaderHooks?.materialAndEnvWgsl ?? defaultSceneHooksWgsl;
     const volDensityWgsl = this.scene.shaderHooks?.volumetricDensityWgsl ?? DEFAULT_VOLUMETRIC_DENSITY_WGSL;
 
+    // Optional WebGPU standard 'subgroups' acceleration (zero LDS atomics in vis_tri_cull,
+    // 32x fewer global totalVisClusters atomics in cull_scene, 32x fewer LDS atomics in vis_classify).
+    // Preserves 100% WebGPU 1.0 Core fallback when 'subgroups' is absent on the device.
+    const hasSubgroups = device.features.has('subgroups' as GPUFeatureName);
+    const replaceMarkerBlock = (src: string, tag: string, replacement: string): string => {
+      const startMarker = `// __VGM_SUBGROUP_${tag}_START__`;
+      const endMarker = `// __VGM_SUBGROUP_${tag}_END__`;
+      const s = src.indexOf(startMarker);
+      const e = src.indexOf(endMarker);
+      if (s < 0 || e < s) {
+        throw new Error(`Missing WGSL subgroup marker block: ${tag}`);
+      }
+      return src.slice(0, s) + replacement + src.slice(e + endMarker.length);
+    };
+
+    let sceneWgslCode = `${virtualMeshSceneWgsl}\n${materialHooksWgsl}`;
+    let visClassifyCode = visClassifyWgsl;
+    let visTriCullCode = visTriCullWgsl;
+
+    if (hasSubgroups) {
+      const cullAllocSg = [
+        'let sgVisCnt = subgroupAdd(1u);',
+        'let sgVisOff = subgroupExclusiveAdd(1u);',
+        'var sgVisBase = 0u;',
+        'if (subgroupElect()) {',
+        '  sgVisBase = atomicAdd(&allCtrl.global.totalVisClusters, sgVisCnt);',
+        '}',
+        'let gi = subgroupBroadcastFirst(sgVisBase) + sgVisOff;',
+      ].join('\n    ');
+      const cullStatsSg = [
+        'let sgStatVis = subgroupAdd(1u);',
+        'let sgStatTris = subgroupAdd(triCnt);',
+        'let sgStatFb = subgroupAdd(select(0u, 1u, isFallback));',
+        'if (subgroupElect()) {',
+        '  atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, sgStatVis);',
+        '  atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, sgStatTris);',
+        '  if (sgStatFb > 0u) {',
+        '    atomicAdd(&allCtrl.groups[groupIdx].fallbackClusters, sgStatFb);',
+        '  }',
+        '}',
+      ].join('\n      ');
+      sceneWgslCode = 'enable subgroups;\n' + sceneWgslCode;
+      sceneWgslCode = replaceMarkerBlock(sceneWgslCode, 'CULL_ALLOC_P1', cullAllocSg);
+      sceneWgslCode = replaceMarkerBlock(sceneWgslCode, 'CULL_STATS_P1', cullStatsSg);
+      sceneWgslCode = replaceMarkerBlock(sceneWgslCode, 'CULL_ALLOC_P2', cullAllocSg);
+      sceneWgslCode = replaceMarkerBlock(sceneWgslCode, 'CULL_STATS_P2', cullStatsSg);
+
+      visClassifyCode =
+        'enable subgroups;\n' +
+        replaceMarkerBlock(
+          visClassifyCode,
+          'VOTE',
+          [
+            'var bitLo = 0u;',
+            '  var bitHi = 0u;',
+            '  if (px < dims.x && py < dims.y) {',
+            '    let v = textureLoad(visTex, vec2<i32>(i32(px), i32(py)), 0).r;',
+            '    if (v != 0u) {',
+            '      let gIdx = (v >> 26u) - 1u;',
+            '      if (gIdx < 32u) {',
+            '        bitLo = 1u << gIdx;',
+            '      } else if (gIdx < 64u) {',
+            '        bitHi = 1u << (gIdx - 32u);',
+            '      }',
+            '    }',
+            '  }',
+            '  let sgLo = subgroupOr(bitLo);',
+            '  let sgHi = subgroupOr(bitHi);',
+            '  if (subgroupElect()) {',
+            '    if (sgLo != 0u) { atomicOr(&wgAssetMask[0u], sgLo); }',
+            '    if (sgHi != 0u) { atomicOr(&wgAssetMask[1u], sgHi); }',
+            '  }',
+          ].join('\n')
+        );
+
+      visTriCullCode = 'enable subgroups;\n' + visTriCullCode;
+      visTriCullCode = replaceMarkerBlock(visTriCullCode, 'LDS', '');
+      visTriCullCode = replaceMarkerBlock(visTriCullCode, 'INIT', '');
+      visTriCullCode = replaceMarkerBlock(visTriCullCode, 'MARK', '');
+      visTriCullCode = replaceMarkerBlock(
+        visTriCullCode,
+        'COMPACT',
+        [
+          'let keepU = select(0u, 1u, keep);',
+          '    let sgOff = subgroupExclusiveAdd(keepU);',
+          '    let sgCnt = subgroupAdd(keepU);',
+          '    var sgBase = 0u;',
+          '    if (subgroupElect() && sgCnt > 0u) {',
+          '      sgBase = atomicAdd(&tGlobalCtrl.totalSurvTris, sgCnt);',
+          '    }',
+          '    let dst = subgroupBroadcastFirst(sgBase) + sgOff;',
+          '    if (keep && dst < tc.maxGlobalSurvTris) {',
+          '      tOutTris[dst] = vec2<u32>(packedVis, packedIdx);',
+          '    }',
+        ].join('\n')
+      );
+    }
+
     const sceneMod = device.createShaderModule({
       label: 'vgm-scene-shader',
-      code: `${virtualMeshSceneWgsl}\n${materialHooksWgsl}`,
+      code: sceneWgslCode,
     });
     const gtaoMod = device.createShaderModule({
       label: 'vgm-scene-gtao-shader',
@@ -561,11 +659,11 @@ export class VirtualMeshSceneRenderer {
     });
     const visClassifyMod = device.createShaderModule({
       label: 'vgm-scene-vis-classify-shader',
-      code: visClassifyWgsl,
+      code: visClassifyCode,
     });
     const visTriCullMod = device.createShaderModule({
       label: 'vgm-scene-vis-tri-cull-shader',
-      code: visTriCullWgsl,
+      code: visTriCullCode,
     });
 
     this.matSampler = device.createSampler({
