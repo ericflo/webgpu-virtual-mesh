@@ -474,13 +474,10 @@ export class VirtualMeshSceneRenderer {
   private instSortDist = new Float32Array(128);
   private mainVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private mainMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
-  private mainDispatchYScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private shadVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private shadMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
-  private shadDispatchYScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private lookVisCountsScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private lookMaxWgXScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
-  private lookDispatchYScratch = new Uint32Array(VIS_TILE_GROUP_SLOTS);
   private groupInFrustumScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
   private prevMainResetDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
   private groupReqDirtyScratch = new Uint8Array(VIS_TILE_GROUP_SLOTS);
@@ -2529,7 +2526,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     maxRadius: number,
     frameIndex: number,
     stampLru: boolean
-  ): { visCount: number; maxWgX: number; dispatchY: number } {
+  ): { visCount: number; maxWgX: number } {
     const f = g.lookaheadUniformF32;
     const u32 = g.lookaheadUniformU32;
     const visU16 = g.lookaheadVisInstU16;
@@ -2609,24 +2606,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (visCount === 0 || maxWgX === 0) {
-      return { visCount: 0, maxWgX: 0, dispatchY: 0 };
-    }
-
-    let dispatchX = maxWgX;
-    let dispatchY = visCount;
-    if (useCompact === 1 && visCount > 1) {
-      let sumWg = 0;
-      for (let k = 0; k < visCount; k++) sumWg += visWgU16[k] & 0x7fff;
-      if (sumWg > 0 && sumWg <= 32767 && sumWg < maxWgX * visCount) {
-        let running = 0;
-        for (let k = 0; k < visCount; k++) {
-          running += visWgU16[k] & 0x7fff;
-          visWgU16[k] = running;
-        }
-        useCompact = 2;
-        dispatchX = sumWg;
-        dispatchY = 1;
-      }
+      return { visCount: 0, maxWgX: 0 };
     }
 
     f[40] = lx; f[41] = ly; f[42] = lz; f[43] = projScale;
@@ -2647,7 +2627,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[109] = useCompact;
     u32[110] = fullWgX;
     u32[111] = g.globalInstOffset;
-    return { visCount, maxWgX: dispatchX, dispatchY };
+    return { visCount, maxWgX };
   }
 
   setDirectLookAtCamera(
@@ -2869,7 +2849,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     hizProjMat: Mat4 = this.prevProjMat,
     curViewMat: Mat4 = hizViewMat,
     curProjMat: Mat4 = hizProjMat
-  ): { visCount: number; maxWgX: number; dispatchY: number } {
+  ): { visCount: number; maxWgX: number } {
     const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
     const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
     const visU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
@@ -3056,25 +3036,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         visWgU16[j + 1] = wKey;
       }
     }
-    let dispatchX = maxWgX;
-    let dispatchY = visCount;
-    if (useCompact === 1 && visCount > 1) {
-      let sumWg = 0;
-      for (let k = 0; k < visCount; k++) sumWg += visWgU16[k] & 0x7fff;
-      if (sumWg > 0 && sumWg <= 32767 && sumWg < maxWgX * visCount) {
-        let running = 0;
-        for (let k = 0; k < visCount; k++) {
-          const bypassBit = visWgU16[k] & 0x8000;
-          running += visWgU16[k] & 0x7fff;
-          visWgU16[k] = running | bypassBit;
-        }
-        useCompact = 2;
-        dispatchX = sumWg;
-        dispatchY = 1;
-      }
-    }
     if (!isShadow) {
-      g.mainUseCompact = useCompact !== 0;
+      g.mainUseCompact = useCompact === 1;
     }
     u32[108] = visCount;
     u32[109] = useCompact;
@@ -3082,7 +3045,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     u32[111] = isShadow ? 0 : g.globalInstOffset;
     f.set(curViewMat, 240);
     f.set(curProjMat, 256);
-    return { visCount, maxWgX: dispatchX, dispatchY };
+    return { visCount, maxWgX };
   }
 
   renderFrame(
@@ -3398,26 +3361,20 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (numGroups > this.mainVisCountsScratch.length) {
         this.mainVisCountsScratch = new Uint32Array(numGroups);
         this.mainMaxWgXScratch = new Uint32Array(numGroups);
-        this.mainDispatchYScratch = new Uint32Array(numGroups);
         this.shadVisCountsScratch = new Uint32Array(numGroups);
         this.shadMaxWgXScratch = new Uint32Array(numGroups);
-        this.shadDispatchYScratch = new Uint32Array(numGroups);
         this.lookVisCountsScratch = new Uint32Array(numGroups);
         this.lookMaxWgXScratch = new Uint32Array(numGroups);
-        this.lookDispatchYScratch = new Uint32Array(numGroups);
         this.groupInFrustumScratch = new Uint8Array(numGroups);
         this.prevMainResetDirtyScratch = new Uint8Array(numGroups).fill(1);
         this.groupReqDirtyScratch = new Uint8Array(numGroups).fill(1);
       }
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
-      const mainDispatchY = this.mainDispatchYScratch;
       const shadVisCounts = this.shadVisCountsScratch;
       const shadMaxWgX = this.shadMaxWgXScratch;
-      const shadDispatchY = this.shadDispatchYScratch;
       const lookVisCounts = this.lookVisCountsScratch;
       const lookMaxWgX = this.lookMaxWgXScratch;
-      const lookDispatchY = this.lookDispatchYScratch;
       const runLookahead = this.hasLookahead && willReadFeedback;
       let anyLookaheadVis = false;
       const baseLookErr = Math.max(0.25, settings.errorThresholdPx);
@@ -3449,7 +3406,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
         mainVisCounts[gi] = mr.visCount;
         mainMaxWgX[gi] = mr.maxWgX;
-        mainDispatchY[gi] = mr.dispatchY;
         if (shouldUpdateShadow) {
           const sr = this.fillInstUniforms(
             g,
@@ -3469,7 +3425,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           );
           shadVisCounts[gi] = sr.visCount;
           shadMaxWgX[gi] = sr.maxWgX;
-          shadDispatchY[gi] = sr.dispatchY;
         }
         if (runLookahead) {
           const lr = this.fillLookaheadUniforms(
@@ -3485,7 +3440,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           );
           lookVisCounts[gi] = lr.visCount;
           lookMaxWgX[gi] = lr.maxWgX;
-          lookDispatchY[gi] = lr.dispatchY;
           if (lr.visCount > 0 && lr.maxWgX > 0) anyLookaheadVis = true;
         }
       }
@@ -3604,10 +3558,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const g = entry.g;
         const mvc = mainVisCounts[g.groupIndex];
         const mwg = mainMaxWgX[g.groupIndex];
-        const mdy = mainDispatchY[g.groupIndex];
-        if (mvc > 0 && mwg > 0 && mdy > 0) {
+        if (mvc > 0 && mwg > 0) {
           cullPass.setBindGroup(0, g.mainComputeBG);
-          cullPass.dispatchWorkgroups(mwg, mdy, 1);
+          cullPass.dispatchWorkgroups(mwg, mvc, 1);
         }
       }
       // Optional GPU-driven spatial lookahead prefetch (runs inside the same compute pass on feedback frames only!)
@@ -3616,10 +3569,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (let gi = 0; gi < numGroups; gi++) {
           const lvc = lookVisCounts[gi];
           const lwg = lookMaxWgX[gi];
-          const ldy = lookDispatchY[gi];
-          if (lvc > 0 && lwg > 0 && ldy > 0) {
+          if (lvc > 0 && lwg > 0) {
             cullPass.setBindGroup(0, this.groups[gi].lookaheadComputeBG);
-            cullPass.dispatchWorkgroups(lwg, ldy, 1);
+            cullPass.dispatchWorkgroups(lwg, lvc, 1);
           }
         }
       }
@@ -3628,10 +3580,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (const g of this.groups) {
           const svc = shadVisCounts[g.groupIndex];
           const swg = shadMaxWgX[g.groupIndex];
-          const sdy = shadDispatchY[g.groupIndex];
-          if (svc > 0 && swg > 0 && sdy > 0) {
+          if (svc > 0 && swg > 0) {
             cullPass.setBindGroup(0, g.shadowComputeBG);
-            cullPass.dispatchWorkgroups(swg, sdy, 1);
+            cullPass.dispatchWorkgroups(swg, svc, 1);
           }
         }
       }
@@ -3771,17 +3722,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         p2CullPass.dispatchWorkgroups(1);
       }
       p2CullPass.setPipeline(this.cullPhase2Pipeline);
-      const mainDispatchY = this.mainDispatchYScratch;
       for (let i = 0; i < sortedVisGroups.length; i++) {
         const entry = sortedVisGroups[i];
         if (!entry.inFrustum) continue;
         const g = entry.g;
         const mvc = mainVisCounts[g.groupIndex];
         const mwg = mainMaxWgX[g.groupIndex];
-        const mdy = mainDispatchY[g.groupIndex];
-        if (mvc > 0 && mwg > 0 && mdy > 0) {
+        if (mvc > 0 && mwg > 0) {
           p2CullPass.setBindGroup(0, g.mainComputeBG);
-          p2CullPass.dispatchWorkgroups(mwg, mdy, 1);
+          p2CullPass.dispatchWorkgroups(mwg, mvc, 1);
         }
       }
       if (this.prepareTriCullBG && this.triCullBGs && this.triCullDispatchBuf) {
@@ -3886,17 +3835,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const sortedVisGroups = this.visSortEntries;
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
-      const mainDispatchY = this.mainDispatchYScratch;
       for (let i = 0; i < sortedVisGroups.length; i++) {
         const entry = sortedVisGroups[i];
         if (!entry.inFrustum) continue;
         const g = entry.g;
         const mvc = mainVisCounts[g.groupIndex];
         const mwg = mainMaxWgX[g.groupIndex];
-        const mdy = mainDispatchY[g.groupIndex];
-        if (mvc > 0 && mwg > 0 && mdy > 0) {
+        if (mvc > 0 && mwg > 0) {
           warmupReqPass.setBindGroup(0, g.mainComputeBG);
-          warmupReqPass.dispatchWorkgroups(mwg, mdy, 1);
+          warmupReqPass.dispatchWorkgroups(mwg, mvc, 1);
         }
       }
       warmupReqPass.end();

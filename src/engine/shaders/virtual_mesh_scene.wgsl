@@ -398,60 +398,6 @@ fn getVisibleInstMaxWgX(slot: u32) -> u32 {
   return (u.visInstMaxWgX[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
 }
 
-struct CullWorkItem {
-  valid: bool,
-  cid: u32,
-  visSlot: u32,
-  rawMaxWgX: u32,
-};
-
-// Maps either 1D flat prefix-sum workgroups (useCompact == 2, ZERO empty 2D rectangle waves!)
-// or standard 2D (wid.x, wid.y) workgroups to an exact (visSlot, cid, rawMaxWgX) triple.
-fn resolveCullWorkItem(gid: vec3<u32>, wid: vec3<u32>, lid: vec3<u32>) -> CullWorkItem {
-  var item: CullWorkItem;
-  item.valid = false;
-  let totalClusters = u.params1.z;
-  let visCount = u.visInstMeta.x;
-  if (u.visInstMeta.y == 2u) {
-    if (visCount == 0u) { return item; }
-    var lo = 0u;
-    var hi = visCount - 1u;
-    let target = wid.x;
-    for (var it = 0u; it < 7u; it = it + 1u) {
-      let mid = (lo + hi) >> 1u;
-      let midEnd = getVisibleInstMaxWgX(mid) & 0x7FFFu;
-      if (target < midEnd) {
-        hi = mid;
-      } else {
-        lo = mid + 1u;
-      }
-    }
-    let visSlot = lo;
-    let rawEntry = getVisibleInstMaxWgX(visSlot);
-    let curEnd = rawEntry & 0x7FFFu;
-    if (target >= curEnd) { return item; }
-    let prevEnd = select(0u, getVisibleInstMaxWgX(visSlot - 1u) & 0x7FFFu, visSlot > 0u);
-    let cid = (target - prevEnd) * 64u + lid.x;
-    if (cid >= totalClusters) { return item; }
-    item.valid = true;
-    item.cid = cid;
-    item.visSlot = visSlot;
-    item.rawMaxWgX = rawEntry;
-    return item;
-  }
-  let cid = gid.x;
-  let visSlot = gid.y;
-  if (cid >= totalClusters || visSlot >= visCount) { return item; }
-  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
-  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
-  if (wid.x >= instMaxWgX) { return item; }
-  item.valid = true;
-  item.cid = cid;
-  item.visSlot = visSlot;
-  item.rawMaxWgX = rawMaxWgX;
-  return item;
-}
-
 @compute @workgroup_size(64)
 fn reset_scene_indirect(@builtin(local_invocation_id) lid: vec3<u32>) {
   let groupIdx = bitcast<u32>(u.matExtra.w);
@@ -572,15 +518,17 @@ fn reset_scene_phase2(@builtin(local_invocation_id) lid: vec3<u32>) {
 @compute @workgroup_size(64)
 fn cull_warmup_requests(
   @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>
 ) {
-  let work = resolveCullWorkItem(gid, wid, lid);
-  if (!work.valid) { return; }
   let totalClusters = u.params1.z;
-  let cid = work.cid;
-  let visSlot = work.visSlot;
-  let rawMaxWgX = work.rawMaxWgX;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
+
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
 
   let instIdx = getVisibleInstIdx(visSlot);
   let flags = u.params0.z;
@@ -707,14 +655,17 @@ fn cull_warmup_requests(
 @compute @workgroup_size(64)
 fn cull_lookahead_requests(
   @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>
 ) {
-  let work = resolveCullWorkItem(gid, wid, lid);
-  if (!work.valid) { return; }
   let totalClusters = u.params1.z;
-  let cid = work.cid;
-  let visSlot = work.visSlot;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
+
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
 
   let instIdx = getVisibleInstIdx(visSlot);
   let groupIdx = bitcast<u32>(u.matExtra.w);
@@ -818,22 +769,23 @@ fn cull_lookahead_requests(
 @compute @workgroup_size(64)
 fn cull_scene(
   @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>
 ) {
-  let work = resolveCullWorkItem(gid, wid, lid);
-  if (!work.valid) { return; }
   let totalClusters = u.params1.z;
-  let cid = work.cid;
-  let visSlot = work.visSlot;
-  let rawMaxWgX = work.rawMaxWgX;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
 
   let groupIdx = bitcast<u32>(u.matExtra.w);
-  // Cycle-1 wave-uniform instance Hi-Z early-out BEFORE touching instances[] or clusters[]!
+  // Cycle-1 wave-uniform instance Hi-Z + LOD-prefix early-outs BEFORE touching instances[] or clusters[]!
   if (visSlot < 128u) {
     let hizWord = allCtrl.groups[groupIdx].instHizMask[visSlot >> 5u];
     if (((hizWord >> (visSlot & 31u)) & 1u) == 0u) { return; }
   }
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
 
   let instIdx = getVisibleInstIdx(visSlot);
   let flags = u.params0.z;
@@ -1083,15 +1035,13 @@ fn cull_scene(
 @compute @workgroup_size(64)
 fn cull_scene_phase2(
   @builtin(global_invocation_id) gid: vec3<u32>,
-  @builtin(workgroup_id) wid: vec3<u32>,
-  @builtin(local_invocation_id) lid: vec3<u32>
+  @builtin(workgroup_id) wid: vec3<u32>
 ) {
-  let work = resolveCullWorkItem(gid, wid, lid);
-  if (!work.valid) { return; }
   let totalClusters = u.params1.z;
-  let cid = work.cid;
-  let visSlot = work.visSlot;
-  let rawMaxWgX = work.rawMaxWgX;
+  let visCount = u.visInstMeta.x;
+  let cid = gid.x;
+  let visSlot = gid.y;
+  if (cid >= totalClusters || visSlot >= visCount) { return; }
 
   let groupIdx = bitcast<u32>(u.matExtra.w);
   var inP1 = true;
@@ -1103,6 +1053,9 @@ fn cull_scene_phase2(
     inP2 = (allCtrl.groups[groupIdx].instP2Mask[wIdx] & bit) != 0u;
     if (!inP1 && !inP2) { return; }
   }
+  let rawMaxWgX = getVisibleInstMaxWgX(visSlot);
+  let instMaxWgX = select(rawMaxWgX, rawMaxWgX & 0x7FFFu, u.visInstMeta.y != 0u);
+  if (wid.x >= instMaxWgX) { return; }
 
   let instIdx = getVisibleInstIdx(visSlot);
   let flags = u.params0.z;
