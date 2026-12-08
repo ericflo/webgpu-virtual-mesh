@@ -564,21 +564,19 @@ export class VirtualMeshSceneRenderer {
 
     if (hasSubgroups) {
       const cullAllocSg = [
-        'let emitU = select(0u, 1u, emitMain);',
-        'let sgVisCnt = subgroupAdd(emitU);',
-        'let sgVisOff = subgroupExclusiveAdd(emitU);',
+        'let sgVisCnt = subgroupAdd(1u);',
+        'let sgVisOff = subgroupExclusiveAdd(1u);',
         'var sgVisBase = 0u;',
-        'if (subgroupElect() && sgVisCnt > 0u) {',
+        'if (subgroupElect()) {',
         '  sgVisBase = atomicAdd(&allCtrl.global.totalVisClusters, sgVisCnt);',
         '}',
         'let gi = subgroupBroadcastFirst(sgVisBase) + sgVisOff;',
-        'if (emitMain && gi < maxVis) { visIdx = gi; }',
       ].join('\n    ');
       const cullStatsSg = [
-        'let sgStatVis = subgroupAdd(select(0u, 1u, wrote));',
-        'let sgStatTris = subgroupAdd(select(0u, emitTriCnt, wrote));',
-        'let sgStatFb = subgroupAdd(select(0u, 1u, wrote && emitFallback));',
-        'if (subgroupElect() && sgStatVis > 0u) {',
+        'let sgStatVis = subgroupAdd(1u);',
+        'let sgStatTris = subgroupAdd(triCnt);',
+        'let sgStatFb = subgroupAdd(select(0u, 1u, isFallback));',
+        'if (subgroupElect()) {',
         '  atomicAdd(&allCtrl.groups[groupIdx].visibleClusters, sgStatVis);',
         '  atomicAdd(&allCtrl.groups[groupIdx].visibleTriangles, sgStatTris);',
         '  if (sgStatFb > 0u) {',
