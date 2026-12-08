@@ -68,10 +68,8 @@ struct DispatchIndirectArgs {
 var<workgroup> smPos: array<vec4<f32>, 256>;
 var<workgroup> smStartCl: u32;
 var<workgroup> smEndCl: u32;
-// __VGM_SUBGROUP_LDS_START__
 var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
-// __VGM_SUBGROUP_LDS_END__
 
 fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
   let wIdx = baseWord + (bitPos >> 5u);
@@ -149,11 +147,9 @@ fn tri_cull_scene(
   for (var visIdx = startCl + wid.x; visIdx < endCl; visIdx = visIdx + 65535u) {
     // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
     let vis = tVisible[visIdx];
-    // __VGM_SUBGROUP_INIT_START__
     if (lid.x < 4u) {
       atomicStore(&smMask[lid.x], 0u);
     }
-    // __VGM_SUBGROUP_INIT_END__
     let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
     let vertCount = min(256u, (vis.globalInstAndVert >> 14u) & 511u);
     let triCount = (vis.instAndTri >> 12u) & 0xFFu;
@@ -294,12 +290,9 @@ fn tri_cull_scene(
       if (keep) {
         packedVis = (groupIdPlus1 << 26u) | ((visIdx & 0x7FFFFu) << 7u) | (lid.x & 0x7Fu);
         packedIdx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
-        // __VGM_SUBGROUP_MARK_START__
         atomicOr(&smMask[lid.x >> 5u], 1u << (lid.x & 31u));
-        // __VGM_SUBGROUP_MARK_END__
       }
     }
-    // __VGM_SUBGROUP_COMPACT_START__
     workgroupBarrier();
 
     let m0 = atomicLoad(&smMask[0u]);
@@ -336,7 +329,6 @@ fn tri_cull_scene(
         tOutTris[dst] = vec2<u32>(packedVis, packedIdx);
       }
     }
-    // __VGM_SUBGROUP_COMPACT_END__
     if (countCl > 65535u) {
       workgroupBarrier();
     }
