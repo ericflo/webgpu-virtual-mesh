@@ -560,7 +560,10 @@ export class VirtualMeshSceneRenderer {
   private mainCullWorkU32 = new Uint32Array(MAX_MAIN_CULL_WGS);
   // Each nonempty (group, visible slot, workgroup count) run completely describes
   // its consecutive words. An identical prefix is already in the GPU buffer.
-  private mainCullRuns: number[] = [];
+  // Stored in an Int32Array so group indices >= 16 (bit 30+) stay unboxed in V8.
+  private mainCullRuns = new Int32Array(MAX_VIS_ASSET_GROUPS * 128);
+  private mainCullRunCount = 0;
+  private feedbackActiveGroups = new Uint8Array(0);
   private lookCullWorkU32 = new Uint32Array(MAX_LOOK_CULL_WGS);
   private shadCullWorkU32 = new Uint32Array(MAX_SHAD_CULL_WGS);
   private mainFallbackGroupsScratch: SceneAssetGroup[] = [];
@@ -676,7 +679,8 @@ export class VirtualMeshSceneRenderer {
   private resetPhase2AllPipeline!: GPUComputePipeline;
   private cullAllPipeline!: GPUComputePipeline;
   private cullAllNoHizPipeline!: GPUComputePipeline;
-  private getLookaheadPipeline!: () => GPUComputePipeline;
+  private cullLookaheadAllPipeline: GPUComputePipeline | null = null;
+  private startLookaheadPipelineCompile: (() => void) | null = null;
   private cullPhase2AllPipeline!: GPUComputePipeline;
   private cullShadowAllPipeline!: GPUComputePipeline;
   private getFallbackCullPipeline!: () => GPUComputePipeline;
@@ -1475,11 +1479,29 @@ export class VirtualMeshSceneRenderer {
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 0 } },
     }).then(pipeline => { this.cullAllNoHizPipeline = pipeline; }));
-    this.getLookaheadPipeline = lazyPipeline(() => device.createComputePipeline({
-      label: 'vgm-scene-cull-lookahead-all',
-      layout: cullAllLayout,
-      compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
-    }));
+    let lookaheadStarted = false;
+    this.startLookaheadPipelineCompile = () => {
+      if (lookaheadStarted || this.destroyed) return;
+      lookaheadStarted = true;
+      void device
+        .createComputePipelineAsync({
+          label: 'vgm-scene-cull-lookahead-all',
+          layout: cullAllLayout,
+          compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
+        })
+        .then((pipeline) => {
+          if (!this.destroyed) {
+            this.cullLookaheadAllPipeline = pipeline;
+            if (this.hasLookahead) this.lookaheadDirty = true;
+          }
+        })
+        .catch(() => {
+          lookaheadStarted = false;
+        });
+    };
+    if (this.hasLookahead) {
+      this.startLookaheadPipelineCompile();
+    }
     pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-phase2-all',
       layout: cullAllLayout,
@@ -2095,7 +2117,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       size: Math.max(256, totalFeedbackWords * 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    this.mainCullRuns.length = 0;
+    this.mainCullRunCount = 0;
     this.cullWorkBuf = this.device.createBuffer({
       label: 'vgm-scene-cull-work',
       size: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS + CULL_WORK_SHAD_CHUNKS) * CULL_WORK_CHUNK_BYTES,
@@ -2559,6 +2581,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.groupByAssetId.set(g.spec.id, g);
     }
     this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
+    const maxMainRuns = Math.max(1, loadedGroups.length) * 128;
+    if (this.mainCullRuns.length < maxMainRuns) {
+      this.mainCullRuns = new Int32Array(maxMainRuns);
+    }
+    this.mainCullRunCount = 0;
+    this.feedbackActiveGroups = new Uint8Array(loadedGroups.length);
     this.feedbackRing = new CoalescedFeedbackRing(
       this.device,
       loadedGroups.map((g) => ({
@@ -3642,6 +3670,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.lookaheadErrScale = errSc;
       this.lookaheadPrioScale = prioSc;
       this.lookaheadDirty = true;
+      this.startLookaheadPipelineCompile?.();
     }
   }
 
@@ -5095,8 +5124,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       // Pack exact front-to-back per-instance workgroup list for single-dispatch cull_scene_all
       // (zero empty 2D rectangular waves, zero inter-asset GPU barriers, O(1) L0-cached lookup!)
+      const activeMask = this.feedbackActiveGroups;
+      if (willReadFeedback) {
+        activeMask.fill(0);
+      }
       const mainWork = this.mainCullWorkU32;
       const runs = this.mainCullRuns;
+      const prevRunCount = this.mainCullRunCount;
       let runIndex = 0;
       let dirtyWorkStart = -1;
       for (let i = 0; i < visGroupCnt; i++) {
@@ -5105,6 +5139,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const mvc = mainVisCounts[gi];
         const mwg = mainMaxWgX[gi];
         if (mvc === 0 || mwg === 0) continue;
+        if (willReadFeedback) activeMask[gi] = 1;
         if (!g.mainUseCompact) {
           mainFallbackGroups.push(g);
           continue;
@@ -5139,8 +5174,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           const wCount = visWg[s] & 0x7fff;
           const baseBits = grpBits | ((s & 127) << 19);
           if (wCount === 0) continue;
-          const run = baseBits | wCount;
-          if (dirtyWorkStart < 0 && runs[runIndex] !== run) dirtyWorkStart = totalMainWgs;
+          const run = (baseBits | wCount) | 0;
+          if (dirtyWorkStart < 0 && (runIndex >= prevRunCount || runs[runIndex] !== run)) {
+            dirtyWorkStart = totalMainWgs;
+          }
           if (dirtyWorkStart >= 0) {
             runs[runIndex] = run;
             for (let w = 0; w < wCount; w++) {
@@ -5151,7 +5188,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           runIndex++;
         }
       }
-      runs.length = runIndex;
+      this.mainCullRunCount = runIndex;
       if (dirtyWorkStart >= 0 && this.cullWorkBuf) {
         const dirtyWords = totalMainWgs - dirtyWorkStart;
         this.device.queue.writeBuffer(this.cullWorkBuf, dirtyWorkStart * 4, mainWork, dirtyWorkStart, dirtyWords);
@@ -5167,6 +5204,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           const lvc = lookVisCounts[gi];
           const lwg = lookMaxWgX[gi];
           if (lvc === 0 || lwg === 0) continue;
+          if (willReadFeedback) activeMask[gi] = 1;
           const g = this.groups[gi];
           if (!g.lookaheadUseCompact) {
             lookFallbackGroups.push(g);
@@ -5271,8 +5309,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       // Optional GPU-driven spatial lookahead prefetch (unified single-dispatch on feedback frames only!)
       if (runLookahead && anyLookaheadVis) {
-        if (totalLookWgs > 0 && this.lookCullAllBGs.length > 0) {
-          cullPass.setPipeline(this.getLookaheadPipeline());
+        if (totalLookWgs > 0 && this.lookCullAllBGs.length > 0 && this.cullLookaheadAllPipeline) {
+          cullPass.setPipeline(this.cullLookaheadAllPipeline);
           for (let offset = 0, c = 0; offset < totalLookWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
             const count = Math.min(CULL_WORK_CHUNK_WGS, totalLookWgs - offset);
             cullPass.setBindGroup(0, this.lookCullAllBGs[c]);
@@ -5700,7 +5738,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     // Encode ONE single coalesced GPU->CPU feedback readback for ALL asset pools:
     const pendingFeedbackSlot = this.feedbackRing
-      ? this.feedbackRing.encodeIfReady(encoder, this.feedbackSources, this.frameIndex, fbInterval)
+      ? this.feedbackRing.encodeIfReady(
+          encoder,
+          this.feedbackSources,
+          this.frameIndex,
+          fbInterval,
+          this.feedbackActiveGroups
+        )
       : -1;
     if (pendingFeedbackSlot >= 0) {
       this.lookaheadDirty = false;
@@ -5721,13 +5765,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Single-IPC two-phase coalesced frame feedback:
     //   1 single mapAsync/unmap across ALL assets -> Phase 1 updates pageLastUsed + collects protected ancestor
     //   stamps across ALL slices so SharedGpuPageArena builds its exact-span admission cache ONCE per frame!
-    this.feedbackRing.beginAsyncReadback(slotIdx, (snaps) => {
+    this.feedbackRing.beginAsyncReadback(slotIdx, (snaps, activeMask) => {
       if (this.destroyed) return;
       const n = Math.min(this.groups.length, snaps.length);
       for (let i = 0; i < n; i++) {
         const s = snaps[i];
-        this.groups[i].pool.updateLastUsedFromGpu(s.pageLastUsed, submittedFrame);
-        this.groups[i].streaming.collectFeedbackDemand(
+        const g = this.groups[i];
+        if (
+          !activeMask ||
+          activeMask[i] !== 0 ||
+          s.stats.visibleClusters > 0 ||
+          s.stats.fallbackClusters > 0 ||
+          s.stats.requestedPages > 0
+        ) {
+          g.pool.updateLastUsedFromGpu(s.pageLastUsed, submittedFrame);
+        } else {
+          g.pool.observeFeedbackFrameOnly(submittedFrame);
+        }
+        g.streaming.collectFeedbackDemand(
           s.groupRequests,
           s.pageLastUsed,
           submittedFrame,

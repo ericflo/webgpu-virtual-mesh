@@ -1781,6 +1781,14 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.markPageDirty(pid, PAGE_NOT_RESIDENT);
   }
 
+  observeFeedbackFrameOnly(feedbackFrame: number): void {
+    this.arena.observeFrame(feedbackFrame);
+    if (feedbackFrame > this.lastFeedbackGpuFrame) {
+      this.lastFeedbackGpuFrame = feedbackFrame;
+      this.arena.invalidateAdmissionCache();
+    }
+  }
+
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
     this.arena.observeFrame(feedbackFrame);
     let changed = feedbackFrame > this.lastFeedbackGpuFrame;
@@ -1807,6 +1815,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   setProtectedStamp(stamp: Uint32Array | null, gen: number): void {
+    if (stamp === null && this.protectedStampArr === null && this.lastProtectedPages === undefined) {
+      return;
+    }
     this.protectedStampArr = stamp;
     this.protectedStampGen = gen;
     this.lastProtectedPages = undefined;

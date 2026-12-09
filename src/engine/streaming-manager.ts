@@ -490,21 +490,15 @@ export class StreamingManager {
     }
 
     const useStampPool = 'setProtectedStamp' in this.pool && 'filterAdmissiblePacked' in this.pool;
-    const pGen = ++this.protectedStampGen;
-    if (pGen >= 0x7fffffff) {
-      this.protectedStampArr.fill(0);
-      this.protectedStampGen = 1;
-    }
-    const curPGen = this.protectedStampGen;
 
     // Zero-scan fast-path when GPU reported 0 missing groups!
     if (reportedRequestedGroups === 0) {
       if (useStampPool) {
         (this.pool as unknown as { setProtectedStamp: (s: Uint32Array | null, g: number) => void }).setProtectedStamp(
-          this.protectedStampArr,
-          curPGen
+          null,
+          0
         );
-      } else {
+      } else if (this.protectedAncestors.size > 0) {
         this.protectedAncestors.clear();
       }
       this.lastDemandCount = 0;
@@ -515,6 +509,13 @@ export class StreamingManager {
       }
       return;
     }
+
+    const pGen = ++this.protectedStampGen;
+    if (pGen >= 0x7fffffff) {
+      this.protectedStampArr.fill(0);
+      this.protectedStampGen = 1;
+    }
+    const curPGen = this.protectedStampGen;
 
     // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone!
     // When DAG groups are topologically ordered (pg < g or pg > g), a single non-recursive linear pass

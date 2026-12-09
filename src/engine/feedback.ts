@@ -20,6 +20,8 @@ interface ReadbackSlot {
   buffer: GPUBuffer;
   state: 'idle' | 'mapping';
   frameIndex: number;
+  activeGroups?: Uint8Array;
+  hasActiveMask?: boolean;
 }
 
 /**
@@ -351,7 +353,8 @@ export class CoalescedFeedbackRing {
     encoder: GPUCommandEncoder,
     sources: CoalescedGroupSource[],
     frameIndex: number,
-    minIntervalFrames: number
+    minIntervalFrames: number,
+    activeGroups?: Uint8Array
   ): number {
     if (this.destroyed || this.slices.length === 0) return -1;
     if (frameIndex - this.lastCopyFrame < minIntervalFrames) return -1;
@@ -370,6 +373,15 @@ export class CoalescedFeedbackRing {
     this.nextSlotIdx = (slotIdx + 1) % this.slots.length;
     this.lastCopyFrame = frameIndex;
     slot.frameIndex = frameIndex;
+    if (activeGroups && activeGroups.length >= this.slices.length) {
+      if (!slot.activeGroups || slot.activeGroups.length !== this.slices.length) {
+        slot.activeGroups = new Uint8Array(this.slices.length);
+      }
+      slot.activeGroups.set(activeGroups.subarray(0, this.slices.length));
+      slot.hasActiveMask = true;
+    } else {
+      slot.hasActiveMask = false;
+    }
 
     const bs = this.bulkSource;
     if (bs) {
@@ -393,7 +405,7 @@ export class CoalescedFeedbackRing {
 
   beginAsyncReadback(
     slotIdx: number,
-    onComplete?: (snaps: FeedbackSnapshot[]) => void
+    onComplete?: (snaps: FeedbackSnapshot[], activeGroups?: Uint8Array) => void
   ): void {
     if (slotIdx < 0 || this.destroyed) return;
     const slot = this.slots[slotIdx];
@@ -413,6 +425,7 @@ export class CoalescedFeedbackRing {
         const n = this.slices.length;
         const snaps = this.reusableSnaps;
         const frameIdx = slot.frameIndex;
+        const activeMask = slot.hasActiveMask ? slot.activeGroups : undefined;
 
         for (let i = 0; i < n; i++) {
           const sl = this.slices[i];
@@ -428,17 +441,17 @@ export class CoalescedFeedbackRing {
 
           if (stats.requestedPages > 0) {
             const reqStart = sl.reqOffset >>> 2;
-            const dstReq = sl.cpuGroupRequests;
-            const nGrp = sl.totalGroups;
-            for (let g = 0; g < nGrp; g++) {
-              dstReq[g] = u32[reqStart + g];
-            }
+            sl.cpuGroupRequests.set(u32.subarray(reqStart, reqStart + sl.totalGroups));
           }
-          const useStart = sl.useOffset >>> 2;
-          const dstUse = sl.cpuPageLastUsed;
-          const nPages = sl.totalPages;
-          for (let p = 0; p < nPages; p++) {
-            dstUse[p] = u32[useStart + p];
+          if (
+            !activeMask ||
+            activeMask[i] !== 0 ||
+            stats.visibleClusters > 0 ||
+            stats.fallbackClusters > 0 ||
+            stats.requestedPages > 0
+          ) {
+            const useStart = sl.useOffset >>> 2;
+            sl.cpuPageLastUsed.set(u32.subarray(useStart, useStart + sl.totalPages));
           }
 
           const snap = sl.reusableSnap;
@@ -449,7 +462,7 @@ export class CoalescedFeedbackRing {
         slot.buffer.unmap();
         slot.state = 'idle';
 
-        if (onComplete) onComplete(snaps);
+        if (onComplete) onComplete(snaps, activeMask);
       })
       .catch(() => {
         slot.state = 'idle';
