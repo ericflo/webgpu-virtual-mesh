@@ -159,6 +159,7 @@ interface ScreenTargets {
   tilesY: number;
   tileIndirectBuf: GPUBuffer;
   tileListBuf: GPUBuffer;
+  visTileOccBuf: GPUBuffer;
   visClassifyBG: GPUBindGroup;
   hizTexs: [GPUTexture, GPUTexture];
   hizFullViews: [GPUTextureView, GPUTextureView];
@@ -910,6 +911,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 8, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'uint', viewDimension: '2d' } },
         { binding: 9, visibility: GPUShaderStage.VERTEX, buffer: { type: 'read-only-storage' } },
         { binding: 10, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
 
@@ -935,6 +937,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'uint', viewDimension: '2d' } },
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
 
@@ -968,6 +971,11 @@ export class VirtualMeshSceneRenderer {
           binding: 6,
           visibility: GPUShaderStage.COMPUTE,
           texture: { sampleType: 'unfilterable-float', viewDimension: '2d' },
+        },
+        {
+          binding: 7,
+          visibility: GPUShaderStage.COMPUTE,
+          buffer: { type: 'read-only-storage' },
         },
       ],
     });
@@ -2336,6 +2344,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       size: VIS_TILE_GROUP_SLOTS * tilesX * tilesY * 4,
       usage: GPUBufferUsage.STORAGE,
     });
+    const occTilesX = Math.max(1, (width + 15) >>> 4);
+    const occTilesY = Math.max(1, (height + 15) >>> 4);
+    const occRowWords = Math.max(1, (occTilesX + 31) >>> 5);
+    const visTileOccBuf = this.device.createBuffer({
+      label: 'vgm-scene-vis-tile-occ',
+      size: Math.max(4, occRowWords * occTilesY * 4),
+      usage: GPUBufferUsage.STORAGE,
+    });
     const visClassifyBG = this.device.createBindGroup({
       label: 'vgm-scene-vis-classify-bg',
       layout: this.visClassifyBGL,
@@ -2343,6 +2359,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: visView },
         { binding: 1, resource: { buffer: tileIndirectBuf } },
         { binding: 2, resource: { buffer: tileListBuf } },
+        { binding: 3, resource: { buffer: visTileOccBuf } },
       ],
     });
 
@@ -2516,6 +2533,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: { buffer: this.gtaoAllUBuf, offset: 0, size: GTAO_PARAM_BYTES } },
         { binding: 2, resource: aoViewA },
         { binding: 6, resource: halfDepthFullView },
+        { binding: 7, resource: { buffer: visTileOccBuf } },
       ],
     });
     const gtaoBlurHBG = this.device.createBindGroup({
@@ -2562,6 +2580,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 8, resource: visView },
         { binding: 9, resource: { buffer: tileListBuf } },
         { binding: 10, resource: this.noiseLutView },
+        { binding: 11, resource: { buffer: visTileOccBuf } },
       ],
     });
 
@@ -2581,6 +2600,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       tilesY,
       tileIndirectBuf,
       tileListBuf,
+      visTileOccBuf,
       visClassifyBG,
       hizTexs,
       hizFullViews,
@@ -2613,6 +2633,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.targets.visTex.destroy();
     this.targets.tileIndirectBuf.destroy();
     this.targets.tileListBuf.destroy();
+    this.targets.visTileOccBuf.destroy();
     this.targets.hizTexs[0].destroy();
     this.targets.hizTexs[1].destroy();
     for (const b of this.targets.hizParamBufs) b.destroy();
@@ -4302,6 +4323,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
         : {}),
     });
+    // 8x8 Screen-Tile Visibility Buffer Classification + 16x16 Geometry-Occupancy Bitmask (~0.06ms GPU):
+    // Runs FIRST inside gtaoPass so compute_gtao immediately skips open-floor/sky tiles bit-for-bit!
+    gtaoPass.setBindGroup(0, targets.visClassifyBG);
+    gtaoPass.setPipeline(this.visResetTilesPipeline);
+    gtaoPass.dispatchWorkgroups(1);
+    gtaoPass.setPipeline(this.visClassifyTilesPipeline);
+    gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
+
     const gx = Math.ceil(targets.halfW / 8);
     const gy = Math.ceil(targets.halfH / 8);
     gtaoPass.setPipeline(this.gtaoDepthPipeline);
@@ -4318,13 +4347,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     gtaoPass.setBindGroup(0, targets.gtaoBlurVBG);
     gtaoPass.dispatchWorkgroups(gx, gy);
-
-    // 16x16 Screen-Tile Visibility Buffer Classification (~0.06ms GPU -> zero wasted fullscreen shading!)
-    gtaoPass.setBindGroup(0, targets.visClassifyBG);
-    gtaoPass.setPipeline(this.visResetTilesPipeline);
-    gtaoPass.dispatchWorkgroups(1);
-    gtaoPass.setPipeline(this.visClassifyTilesPipeline);
-    gtaoPass.dispatchWorkgroups(targets.tilesX, targets.tilesY, 1);
 
     // Build full Hi-Z occlusion pyramid right from the final complete VisBuffer depth (skipped when stationary cull is cached!)
     const builtFinalHiz = settings.enableOcclusionCulling && !settings.freezeLodCamera && !skipStaticCull;

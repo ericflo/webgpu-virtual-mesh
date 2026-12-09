@@ -15,6 +15,7 @@ struct GtaoParams {
 @group(0) @binding(4) var halfDepthMip0Out: texture_storage_2d<r32float, write>;
 @group(0) @binding(5) var halfDepthMip1Out: texture_storage_2d<r32float, write>;
 @group(0) @binding(6) var halfDepthTex: texture_2d<f32>;
+@group(0) @binding(7) var<storage, read> tileOccBits: array<u32>;
 
 fn ign(p: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
@@ -61,7 +62,7 @@ fn build_gtao_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 var<workgroup> smDepth: array<f32, 100>;
-var<workgroup> smAnyNear: atomic<u32>;
+var<workgroup> smMinZBits: atomic<u32>;
 
 fn evalHorizonTap(
   px: vec2<f32>,
@@ -91,8 +92,8 @@ fn evalHorizonTap(
   return curMax;
 }
 
-// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (LDS 10x10 normal preload, wave-uniform far-tile skip,
-// hoisted step fractions, constant-mip unrolled taps & sub-pixel center self-hit skip!)
+// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (LDS 10x10 normal preload, wave-uniform far-tile &
+// bit-exact open-floor/sky tile-occupancy skip, hoisted step fractions, constant-mip unrolled taps!)
 @compute @workgroup_size(8, 8)
 fn compute_gtao(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -101,7 +102,7 @@ fn compute_gtao(
 ) {
   let tIdx = lid.y * 8u + lid.x;
   if (tIdx == 0u) {
-    atomicStore(&smAnyNear, 0u);
+    atomicStore(&smMinZBits, 0x7F7FFFFFu);
   }
   workgroupBarrier();
 
@@ -117,17 +118,17 @@ fn compute_gtao(
   let ly0 = i32(tIdx / 10u);
   let dLoad0 = textureLoad(halfDepthTex, clamp(baseCoord + vec2<i32>(lx0, ly0), vec2<i32>(0), maxC), 0).r;
   smDepth[tIdx] = dLoad0;
-  var localNear = dLoad0 < maxAoDist;
+  var localMinZ = max(dLoad0, 0.0);
   if (tIdx < 36u) {
     let idx1 = tIdx + 64u;
     let lx1 = i32(idx1 % 10u);
     let ly1 = i32(idx1 / 10u);
     let dLoad1 = textureLoad(halfDepthTex, clamp(baseCoord + vec2<i32>(lx1, ly1), vec2<i32>(0), maxC), 0).r;
     smDepth[idx1] = dLoad1;
-    if (dLoad1 < maxAoDist) { localNear = true; }
+    localMinZ = min(localMinZ, max(dLoad1, 0.0));
   }
-  if (localNear) {
-    atomicStore(&smAnyNear, 1u);
+  if (localMinZ < maxAoDist) {
+    atomicMin(&smMinZBits, bitcast<u32>(localMinZ));
   }
   workgroupBarrier();
 
@@ -136,8 +137,55 @@ fn compute_gtao(
 
   let cIdx = (lid.y + 1u) * 10u + (lid.x + 1u);
   let z0 = smDepth[cIdx];
-  if (atomicLoad(&smAnyNear) == 0u || z0 >= maxAoDist) {
+  let minZ = bitcast<f32>(atomicLoad(&smMinZBits));
+  if (minZ >= maxAoDist || z0 >= maxAoDist) {
     textureStore(aoOutTex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
+    return;
+  }
+
+  let projScale = abs(params.invProj[0][0]);
+  // Workgroup-uniform bit-exact open-floor/sky skip:
+  // If ZERO virtual-mesh VisBuffer geometry exists anywhere within the worst-case horizon search box of this
+  // 8x8 half-res (16x16 full-res) tile, every tap hits only the flat ground plane (dot(diff, N) == 0) or sky,
+  // so occlusion is mathematically 0.0 -> skip normal reconstruction & all 18-24 horizon taps!
+  let maxUvRadWg = clamp(radiusM / max(max(minZ, 0.1) * projScale * 2.0, 0.15), 0.008, 0.095);
+  let radTiles = u32(ceil((maxUvRadWg * params.sizeInfo.x + 6.0) * (1.0 / 16.0)));
+  let occW = (u32(params.sizeInfo.x) + 15u) >> 4u;
+  let occH = (u32(params.sizeInfo.y) + 15u) >> 4u;
+  let occRowWords = (occW + 31u) >> 5u;
+  let tx0 = select(0u, wid.x - radTiles, wid.x > radTiles);
+  let tx1 = min(wid.x + radTiles, occW - 1u);
+  let ty0 = select(0u, wid.y - radTiles, wid.y > radTiles);
+  let ty1 = min(wid.y + radTiles, occH - 1u);
+  let w0 = tx0 >> 5u;
+  let w1 = tx1 >> 5u;
+  let loMask = 0xFFFFFFFFu << (tx0 & 31u);
+  let hiMask = 0xFFFFFFFFu >> (31u - (tx1 & 31u));
+  var anyMeshInBox = false;
+  if (w0 == w1) {
+    let m = loMask & hiMask;
+    for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
+      if ((tileOccBits[ry * occRowWords + w0] & m) != 0u) {
+        anyMeshInBox = true;
+        break;
+      }
+    }
+  } else {
+    for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
+      let rBase = ry * occRowWords;
+      var hit = (tileOccBits[rBase + w0] & loMask) | (tileOccBits[rBase + w1] & hiMask);
+      for (var rw = w0 + 1u; rw < w1; rw = rw + 1u) {
+        hit |= tileOccBits[rBase + rw];
+      }
+      if (hit != 0u) {
+        anyMeshInBox = true;
+        break;
+      }
+    }
+  }
+  if (!anyMeshInBox) {
+    let lz = packDepth16(max(z0, 0.1));
+    textureStore(aoOutTex, coord, vec4<f32>(1.0, lz.x, lz.y, 1.0));
     return;
   }
 
@@ -169,7 +217,6 @@ fn compute_gtao(
   // Project world-space AO radius (~1.85m) cleanly into UV radius
   let maxR2 = (radiusM * 1.8) * (radiusM * 1.8);
   let invFalloffR2 = 1.0 / ((radiusM * 1.65) * (radiusM * 1.65));
-  let projScale = abs(params.invProj[0][0]);
   let maxUvRad = clamp(radiusM / max(viewDist * projScale * 2.0, 0.15), 0.008, 0.095);
   let maxPxRad = maxUvRad * max(aoSizeF.x, aoSizeF.y);
 

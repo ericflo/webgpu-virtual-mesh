@@ -13,6 +13,9 @@ struct TileIndirectArgs {
 @group(0) @binding(0) var visTex: texture_2d<u32>;
 @group(0) @binding(1) var<storage, read_write> tileIndirect: array<TileIndirectArgs>;
 @group(0) @binding(2) var<storage, read_write> tileList: array<u32>;
+// Compact 16x16 screen-tile geometry-occupancy bitmask (1 bit per 16x16 full-res tile = ~516B at 1477x682!)
+// Enables bit-exact open-floor/sky skips in compute_gtao and floor shader VisBuffer probes.
+@group(0) @binding(3) var<storage, read_write> tileOccBits: array<atomic<u32>>;
 
 var<workgroup> wgAssetMask: array<atomic<u32>, 2>;
 
@@ -24,6 +27,10 @@ fn reset_vis_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     atomicStore(&tileIndirect[idx].instanceCount, 0u);
     tileIndirect[idx].firstVertex = 0u;
     tileIndirect[idx].firstInstance = 0u;
+  }
+  let occLen = arrayLength(&tileOccBits);
+  for (var i = idx; i < occLen; i = i + 64u) {
+    atomicStore(&tileOccBits[i], 0u);
   }
 }
 
@@ -53,8 +60,19 @@ fn classify_vis_tiles(
   }
   workgroupBarrier();
 
+  // Stamp 16x16 tile occupancy bit once per non-empty 8x8 tile (1 atomicOr per 64 threads!)
+  let m0 = atomicLoad(&wgAssetMask[0u]);
+  let m1 = atomicLoad(&wgAssetMask[1u]);
+  if (lidx == 0u && (m0 | m1) != 0u) {
+    let occW = (dims.x + 15u) >> 4u;
+    let occRowWords = (occW + 31u) >> 5u;
+    let ox = wid.x >> 1u;
+    let oy = wid.y >> 1u;
+    atomicOr(&tileOccBits[oy * occRowWords + (ox >> 5u)], 1u << (ox & 31u));
+  }
+
   // Parallel 64-lane tile emission: lanes 0..63 each test their own asset bit in 1 cycle!
-  let mask = atomicLoad(&wgAssetMask[lidx >> 5u]);
+  let mask = select(m0, m1, lidx >= 32u);
   if (((mask >> (lidx & 31u)) & 1u) != 0u) {
     let tilesX = (dims.x + 7u) >> 3u;
     let tilesY = (dims.y + 7u) >> 3u;

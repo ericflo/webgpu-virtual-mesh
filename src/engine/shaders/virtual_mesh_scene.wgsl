@@ -1270,6 +1270,7 @@ fn cull_scene_phase2(
 @group(1) @binding(8) var visTex: texture_2d<u32>;
 @group(1) @binding(9) var<storage, read> visTileList: array<u32>;
 @group(1) @binding(10) var noiseLutTex: texture_2d<f32>;
+@group(1) @binding(11) var<storage, read> visTileOcc: array<u32>;
 
 fn decodeOctNormal(ox: f32, oy: f32) -> vec3<f32> {
   var n = vec3<f32>(ox, oy, 1.0 - abs(ox) - abs(oy));
@@ -1565,6 +1566,16 @@ fn sampleNoiseVal(p: vec2<f32>) -> f32 {
 fn sampleNoiseFbm2(p: vec2<f32>) -> f32 {
   let s = textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0);
   return s.r * 0.67 + s.a * 0.33;
+}
+
+// L0-resident 16x16 screen-tile geometry-occupancy bitmask (~516B at 1477x682):
+// returns true iff the 16x16 screen tile containing `px` has >= 1 virtual-mesh VisBuffer pixel!
+fn visTileHasGeometry(px: vec2<i32>, vpSize: vec2<f32>) -> bool {
+  let occW = (u32(vpSize.x) + 15u) >> 4u;
+  let occRowWords = (occW + 31u) >> 5u;
+  let ox = u32(px.x) >> 4u;
+  let oy = u32(px.y) >> 4u;
+  return ((visTileOcc[oy * occRowWords + (ox >> 5u)] >> (ox & 31u)) & 1u) != 0u;
 }
 
 fn fbm2(pIn: vec2<f32>) -> f32 {
