@@ -1385,12 +1385,12 @@ struct VisRasterOut {
 // Direct vertex-index position pull for Single-Draw Compacted Hardware VisBuffer Raster:
 // Pre-unpacked (i0, i1, i2) from tri_cull_scene eliminates 2 rPagePool loads & 1 full serial hop per vertex!
 fn pullClusterPosDirect(localVert: u32, visIdx: u32) -> vec4<f32> {
-  let vis = rVisible[visIdx];
-  let mvpIdx = vis.globalInstAndVert & 0x3FFFu;
-  let dataBaseWord = vis.dataBaseWord;
-  let h0 = vis.h0;
-  let h1 = vis.h1;
-  let vertBits = (vis.h2Packed >> 8u) & 255u;
+  // Load only the 5 required fields of VisibleInstCluster (skips unused clusterId, instAndTri, uvMin across 6M+ verts!)
+  let mvpIdx = rVisible[visIdx].globalInstAndVert & 0x3FFFu;
+  let dataBaseWord = rVisible[visIdx].dataBaseWord;
+  let h0 = rVisible[visIdx].h0;
+  let h1 = rVisible[visIdx].h1;
+  let vertBits = (rVisible[visIdx].h2Packed >> 8u) & 255u;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;

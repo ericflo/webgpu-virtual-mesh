@@ -6,6 +6,8 @@
 //   3. Compacts surviving triangles into a single flat visibility-ID list (1 global atomicAdd per cluster)
 //      so the hardware VisBuffer renders the entire multi-asset scene in ONE single drawIndirect call!
 
+override SPEC_ENABLE_TRI_HIZ: bool = true;
+
 struct TriCullParams {
   viewportW: f32,
   viewportH: f32,
@@ -133,7 +135,7 @@ fn tri_cull_scene(
   let endCl = workgroupUniformLoad(&smEndCl);
   let countCl = select(0u, endCl - startCl, endCl > startCl);
 
-  let doTriHiz = (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
+  let doTriHiz = SPEC_ENABLE_TRI_HIZ && (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
   let halfVpW = tc.viewportW * 0.5;
   let halfVpH = tc.viewportH * 0.5;
   let biasX0 = halfVpW - 0.504;

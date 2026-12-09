@@ -500,6 +500,7 @@ export class VirtualMeshSceneRenderer {
   private resetAllPipeline!: GPUComputePipeline;
   private resetPhase2AllPipeline!: GPUComputePipeline;
   private cullAllPipeline!: GPUComputePipeline;
+  private cullAllNoHizPipeline!: GPUComputePipeline;
   private cullLookaheadAllPipeline!: GPUComputePipeline;
   private cullPhase2AllPipeline!: GPUComputePipeline;
   private cullShadowAllPipeline!: GPUComputePipeline;
@@ -510,6 +511,7 @@ export class VirtualMeshSceneRenderer {
   private prepareTriCullPipeline!: GPUComputePipeline;
   private prepareTriCullP2Pipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
+  private triCullNoHizPipeline!: GPUComputePipeline;
   private finalizeTriCullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
@@ -1052,7 +1054,12 @@ export class VirtualMeshSceneRenderer {
     this.cullAllPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull-all',
       layout: cullAllLayout,
-      compute: { module: cullAllMod, entryPoint: 'cull_scene_all' },
+      compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 1 } },
+    });
+    this.cullAllNoHizPipeline = device.createComputePipeline({
+      label: 'vgm-scene-cull-all-nohiz',
+      layout: cullAllLayout,
+      compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 0 } },
     });
     this.cullLookaheadAllPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull-lookahead-all',
@@ -1104,7 +1111,12 @@ export class VirtualMeshSceneRenderer {
     this.triCullPipeline = device.createComputePipeline({
       label: 'vgm-scene-tri-cull',
       layout: triCullLayout,
-      compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene' },
+      compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene', constants: { SPEC_ENABLE_TRI_HIZ: 1 } },
+    });
+    this.triCullNoHizPipeline = device.createComputePipeline({
+      label: 'vgm-scene-tri-cull-nohiz',
+      layout: triCullLayout,
+      compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene', constants: { SPEC_ENABLE_TRI_HIZ: 0 } },
     });
     this.finalizeTriCullPipeline = device.createComputePipeline({
       label: 'vgm-scene-finalize-tri-cull',
@@ -4179,7 +4191,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       // Unified single-dispatch main-camera culling in exact front-to-back order across ALL compact asset groups!
       if (totalMainWgs > 0 && this.mainCullAllBGs.length > 0) {
-        cullPass.setPipeline(this.cullAllPipeline);
+        cullPass.setPipeline(useHiZ ? this.cullAllPipeline : this.cullAllNoHizPipeline);
         for (let offset = 0, c = 0; offset < totalMainWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
           const count = Math.min(CULL_WORK_CHUNK_WGS, totalMainWgs - offset);
           cullPass.setBindGroup(0, this.mainCullAllBGs[c]);
@@ -4248,7 +4260,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         cullPass.setPipeline(this.prepareTriCullPipeline);
         cullPass.setBindGroup(0, this.prepareTriCullBG);
         cullPass.dispatchWorkgroups(1);
-        cullPass.setPipeline(this.triCullPipeline);
+        cullPass.setPipeline(enableTriHiZ !== 0 ? this.triCullPipeline : this.triCullNoHizPipeline);
         cullPass.setBindGroup(0, this.triCullBGs[prevIdx]);
         cullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
         cullPass.setPipeline(this.finalizeTriCullPipeline);
@@ -4409,7 +4421,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         p2CullPass.setPipeline(this.prepareTriCullP2Pipeline);
         p2CullPass.setBindGroup(0, this.prepareTriCullBG);
         p2CullPass.dispatchWorkgroups(1);
-        p2CullPass.setPipeline(this.triCullPipeline);
+        p2CullPass.setPipeline(this.triCullNoHizPipeline);
         p2CullPass.setBindGroup(0, this.triCullBGs[curIdx]);
         p2CullPass.dispatchWorkgroupsIndirect(this.triCullDispatchBuf, 0);
         p2CullPass.setPipeline(this.finalizeTriCullPipeline);

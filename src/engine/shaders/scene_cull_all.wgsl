@@ -5,6 +5,7 @@
 
 const PAGE_NOT_RESIDENT: u32 = 0xFFFFFFFFu;
 const INVALID_GROUP: u32 = 0xFFFFFFFFu;
+override SPEC_ENABLE_HIZ: bool = true;
 
 struct SceneInstUniforms {
   viewProj: mat4x4<f32>,
@@ -159,12 +160,19 @@ fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: 
 }
 
 fn sphereInFrustum(groupIdx: u32, sphere: vec4<f32>) -> bool {
-  for (var i = 0u; i < 6u; i = i + 1u) {
-    let p = allUniforms[groupIdx].u.frustumPlanes[i];
-    if (dot(p.xyz, sphere.xyz) + p.w < -sphere.w) {
-      return false;
-    }
-  }
+  // Test NEAR (4) first -> rejects behind-camera clusters on plane 1 instead of plane 5!
+  let p4 = allUniforms[groupIdx].u.frustumPlanes[4u];
+  if (dot(p4.xyz, sphere.xyz) + p4.w < -sphere.w) { return false; }
+  let p0 = allUniforms[groupIdx].u.frustumPlanes[0u];
+  if (dot(p0.xyz, sphere.xyz) + p0.w < -sphere.w) { return false; }
+  let p1 = allUniforms[groupIdx].u.frustumPlanes[1u];
+  if (dot(p1.xyz, sphere.xyz) + p1.w < -sphere.w) { return false; }
+  let p5 = allUniforms[groupIdx].u.frustumPlanes[5u];
+  if (dot(p5.xyz, sphere.xyz) + p5.w < -sphere.w) { return false; }
+  let p2 = allUniforms[groupIdx].u.frustumPlanes[2u];
+  if (dot(p2.xyz, sphere.xyz) + p2.w < -sphere.w) { return false; }
+  let p3 = allUniforms[groupIdx].u.frustumPlanes[3u];
+  if (dot(p3.xyz, sphere.xyz) + p3.w < -sphere.w) { return false; }
   return true;
 }
 
@@ -178,19 +186,24 @@ fn isBackfaceCulledLocal(
   conePacked: u32,
   gInst: u32,
   modelPos: vec3<f32>,
-  camPos: vec3<f32>
+  camPos: vec3<f32>,
+  isUniformScale: bool,
+  precomputedLocalCam: vec3<f32>
 ) -> bool {
   let cutoff = unpackSnorm8((conePacked >> 24u) & 0xFFu);
   if (cutoff >= 0.99 || cutoff < -0.99) {
     return false;
   }
-  let normalMat = allInstances[gInst].normalMat;
-  let camDelta = camPos - modelPos;
-  let localCam = vec3<f32>(
-    dot(normalMat[0].xyz, camDelta),
-    dot(normalMat[1].xyz, camDelta),
-    dot(normalMat[2].xyz, camDelta)
-  );
+  var localCam = precomputedLocalCam;
+  if (!isUniformScale) {
+    let normalMat = allInstances[gInst].normalMat;
+    let camDelta = camPos - modelPos;
+    localCam = vec3<f32>(
+      dot(normalMat[0].xyz, camDelta),
+      dot(normalMat[1].xyz, camDelta),
+      dot(normalMat[2].xyz, camDelta)
+    );
+  }
   let rawAxis = vec3<f32>(
     unpackSnorm8(conePacked & 0xFFu),
     unpackSnorm8((conePacked >> 8u) & 0xFFu),
@@ -364,7 +377,6 @@ fn cull_scene_all(
   let useOff = offsets.w;
   let groupBitsWordOff = params1.y;
 
-  let model = allInstances[globalInstIdx].model;
   let instInfo = allInstances[globalInstIdx].instInfo;
   let sc = instInfo.x;
   let cullCamPos = allUniforms[groupIdx].u.cullCamPosAndThresh.xyz;
@@ -380,9 +392,14 @@ fn cull_scene_all(
   let isUniformScale = instInfo.z > 0.5;
   var lCam = vec3<f32>(0.0);
   if (isUniformScale) {
+    // Compute lCam in a tight scope so the 64B model matrix does NOT stay live in 16 VGPRs across 95%-rejected clusters!
     let invSc2 = 1.0 / (sc * sc);
-    let camD = cullCamPos - model[3].xyz;
-    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+    let camD = cullCamPos - allInstances[globalInstIdx].model[3].xyz;
+    lCam = vec3<f32>(
+      dot(allInstances[globalInstIdx].model[0].xyz, camD),
+      dot(allInstances[globalInstIdx].model[1].xyz, camD),
+      dot(allInstances[globalInstIdx].model[2].xyz, camD)
+    ) * invSc2;
   }
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
@@ -403,7 +420,7 @@ fn cull_scene_all(
       bitcast<f32>(allClustersRaw[hotBase + 2u]),
       bitcast<f32>(allClustersRaw[hotBase + 3u])
     );
-    let wParentSphere = transformSphereMat(parentSphere, model, sc);
+    let wParentSphere = transformSphereMat(parentSphere, allInstances[globalInstIdx].model, sc);
     parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
   }
   if (parentErrPx <= errorThreshold) {
@@ -437,7 +454,7 @@ fn cull_scene_all(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      let wOwnSphere = transformSphereMat(ownSphere, model, sc);
+      let wOwnSphere = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
       ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
     }
   }
@@ -462,17 +479,18 @@ fn cull_scene_all(
     bitcast<f32>(allClustersRaw[coldBase + 3u])
   );
   let recordStats = isReady && ((flags & 128u) != 0u);
+  let model = allInstances[globalInstIdx].model;
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
   if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) {
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].frustumCulled, 1u); }
     return;
   }
   let normalConePacked = allClustersRaw[coldBase + 9u];
-  if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos)) {
+  if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos, isUniformScale, lCam)) {
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].backfaceCulled, 1u); }
     return;
   }
-  if ((flags & 16u) != 0u && (instInfo.w <= 0.5) && isOccludedByHiZEx(groupIdx, wCullSphere, false)) {
+  if (SPEC_ENABLE_HIZ && (flags & 16u) != 0u && (instInfo.w <= 0.5) && isOccludedByHiZEx(groupIdx, wCullSphere, false)) {
     if (recordStats && (flags & 512u) == 0u) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
     return;
   }
@@ -572,7 +590,6 @@ fn cull_lookahead_all(
   let useOff = offsets.w;
   let groupBitsWordOff = params1.y;
 
-  let model = allInstances[globalInstIdx].model;
   let instInfo = allInstances[globalInstIdx].instInfo;
   let sc = instInfo.x;
   let lookPos = allUniforms[groupIdx].u.cullCamPosAndThresh.xyz;
@@ -587,8 +604,12 @@ fn cull_lookahead_all(
   var lCam = vec3<f32>(0.0);
   if (isUniformScale) {
     let invSc2 = 1.0 / (sc * sc);
-    let camD = lookPos - model[3].xyz;
-    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+    let camD = lookPos - allInstances[globalInstIdx].model[3].xyz;
+    lCam = vec3<f32>(
+      dot(allInstances[globalInstIdx].model[0].xyz, camD),
+      dot(allInstances[globalInstIdx].model[1].xyz, camD),
+      dot(allInstances[globalInstIdx].model[2].xyz, camD)
+    ) * invSc2;
   }
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
@@ -611,7 +632,7 @@ fn cull_lookahead_all(
       bitcast<f32>(allClustersRaw[hotBase + 2u]),
       bitcast<f32>(allClustersRaw[hotBase + 3u])
     );
-    let wPs = transformSphereMat(ps, model, sc);
+    let wPs = transformSphereMat(ps, allInstances[globalInstIdx].model, sc);
     parentErrPx = projectError(parentErrRaw * sc, wPs, lookPos, projScale);
   }
   if (parentErrPx <= effThresh) { return; }
@@ -641,7 +662,7 @@ fn cull_lookahead_all(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      let wOwn = transformSphereMat(ownSphere, model, sc);
+      let wOwn = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
       ownErrPx = projectError(ownErrRaw * sc, wOwn, lookPos, projScale);
     }
   }
@@ -800,7 +821,7 @@ fn cull_scene_phase2_all(
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
   if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) { return; }
   let normalConePacked = allClustersRaw[coldBase + 9u];
-  if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos)) { return; }
+  if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos, isUniformScale, lCam)) { return; }
 
   if (inP1 && ((instInfo.w > 0.5) || !isOccludedByHiZEx(groupIdx, wCullSphere, false))) {
     return;
