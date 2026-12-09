@@ -168,7 +168,7 @@ export interface VirtualMeshSceneDefinition {
   cameraNear?: number;
   /** Optional far clip plane distance in meters (defaults to 950.0). */
   cameraFar?: number;
-  /** Optional half-extent in meters for the camera-centered ground/water floor plane (defaults to 420.0). */
+  /** Half-extent in meters for a camera-centered floor. Omit to use the fixed showcase floor. */
   floorExtent?: number;
   /** Optional list of packed static world bundle IDs to load metadata and textures from. */
   metaBundleIds?: string[];

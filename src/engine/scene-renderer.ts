@@ -3087,7 +3087,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
     const tileListBuf = this.device.createBuffer({
       label: 'vgm-scene-vis-tile-list',
-      size: VIS_TILE_GROUP_SLOTS * tilesX * tilesY * 4,
+      // PBR uses two material lists. The diagnostic views use one per loaded asset.
+      size: Math.max(2, this.groups.length) * tilesX * tilesY * 4,
       usage: GPUBufferUsage.STORAGE,
     });
     const occTilesX = Math.max(1, (width + 15) >>> 4);
@@ -4554,11 +4555,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
     }
-    const fbInterval = anyUnconverged ? 1 : (this.cameraMovingFrames > 0 || moved) ? 4 : 16;
+    // A converged snapshot describes the previous view. Read the new demand on
+    // the cut/warmup frame and while settling, before throttling steady feedback.
+    const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
+    const settling = !moved && this.cameraMovingFrames > 0;
+    const fbInterval = anyUnconverged || waitingHizWarmup || settling ? 1 : moved ? 4 : 16;
     const willReadFeedback = this.feedbackRing?.canEncode(this.frameIndex, fbInterval) ?? false;
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
-    const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
     const runPhase2 = useHiZ && !useFrozen && (cameraInMotion || totalPagesInstalled > 0);
     const prevIdx: 0 | 1 = this.prevHizIdx;
     const curIdx: 0 | 1 = prevIdx === 0 ? 1 : 0;
@@ -4592,7 +4596,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     lf[69] = this.dynamicParams1[1];
     lf[70] = this.dynamicParams1[2];
     lf[71] = this.dynamicParams1[3];
-    lf[72] = this.scene.floorExtent ?? 420.0;
+    lf[72] = this.scene.floorExtent ?? 0;
     lf[73] = this.dynamicParams2[0];
     lf[74] = this.dynamicParams2[1];
     lf[75] = this.dynamicParams2[2];

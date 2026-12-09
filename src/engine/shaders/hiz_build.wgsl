@@ -18,14 +18,8 @@ struct HizParams {
 @group(0) @binding(5) var dstMipTex3: texture_storage_2d<r32float, write>;
 @group(0) @binding(6) var dstMipTex4: texture_storage_2d<r32float, write>;
 
-@compute @workgroup_size(8, 8)
-fn build_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
-  if (gid.x >= params.dstWidth || gid.y >= params.dstHeight) {
-    return;
-  }
-
-  // Exact inclusive source pixel footprint covering UV [x/dstW, (x+1)/dstW] x [y/dstH, (y+1)/dstH]
-  // dstWidth/dstHeight are guaranteed exact powers of two -> single-cycle bit shifts instead of 4x u32 divs!
+// Mip zero covers the entire source pixel footprint, including partially covered edge texels.
+fn footprintMaxDepth(gid: vec3<u32>) -> f32 {
   let shiftX = firstLeadingBit(params.dstWidth);
   let shiftY = firstLeadingBit(params.dstHeight);
   let sx0 = (gid.x * params.srcWidth) >> shiftX;
@@ -39,7 +33,16 @@ fn build_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
       d = max(d, textureLoad(srcDepthTex, vec2<i32>(i32(sx), i32(sy)), 0));
     }
   }
+  return d;
+}
 
+@compute @workgroup_size(8, 8)
+fn build_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
+  if (gid.x >= params.dstWidth || gid.y >= params.dstHeight) {
+    return;
+  }
+
+  let d = footprintMaxDepth(gid);
   textureStore(dstMipTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(d, 0.0, 0.0, 0.0));
 }
 
@@ -64,6 +67,35 @@ fn reduce_mip(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 var<workgroup> smHiz: array<f32, 64>;
 
+// Each writer replaces the top-left texel of its own footprint. Compacting the
+// values into adjacent slots here would overwrite another invocation's input.
+fn storeFourMips(gid: vec3<u32>, wid: vec3<u32>, lid: vec3<u32>, depth: f32) {
+  textureStore(dstMipTex, gid.xy, vec4<f32>(depth));
+  smHiz[lid.y * 8u + lid.x] = depth;
+  workgroupBarrier();
+
+  if (lid.x < 4u && lid.y < 4u) {
+    let i = lid.y * 16u + lid.x * 2u;
+    let d = max(max(smHiz[i], smHiz[i + 1u]), max(smHiz[i + 8u], smHiz[i + 9u]));
+    textureStore(dstMipTex2, wid.xy * 4u + lid.xy, vec4<f32>(d));
+    smHiz[i] = d;
+  }
+  workgroupBarrier();
+
+  if (lid.x < 2u && lid.y < 2u) {
+    let i = lid.y * 32u + lid.x * 4u;
+    let d = max(max(smHiz[i], smHiz[i + 2u]), max(smHiz[i + 16u], smHiz[i + 18u]));
+    textureStore(dstMipTex3, wid.xy * 2u + lid.xy, vec4<f32>(d));
+    smHiz[i] = d;
+  }
+  workgroupBarrier();
+
+  if (lid.x == 0u && lid.y == 0u) {
+    let d = max(max(smHiz[0u], smHiz[4u]), max(smHiz[32u], smHiz[36u]));
+    textureStore(dstMipTex4, wid.xy, vec4<f32>(d));
+  }
+}
+
 @compute @workgroup_size(8, 8)
 fn reduce_mip4(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -76,39 +108,7 @@ fn reduce_mip4(
   d = max(d, textureLoad(srcMipTex, vec2<i32>(i32(sx0 + 1u), i32(sy0)), 0).r);
   d = max(d, textureLoad(srcMipTex, vec2<i32>(i32(sx0), i32(sy0 + 1u)), 0).r);
   d = max(d, textureLoad(srcMipTex, vec2<i32>(i32(sx0 + 1u), i32(sy0 + 1u)), 0).r);
-  textureStore(dstMipTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(d, 0.0, 0.0, 0.0));
-
-  smHiz[lid.y * 8u + lid.x] = d;
-  workgroupBarrier();
-
-  if (lid.x < 4u && lid.y < 4u) {
-    let lx = lid.x * 2u;
-    let ly = lid.y * 2u;
-    var d2 = smHiz[ly * 8u + lx];
-    d2 = max(d2, smHiz[ly * 8u + lx + 1u]);
-    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx]);
-    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx + 1u]);
-    textureStore(dstMipTex2, vec2<i32>(i32(wid.x * 4u + lid.x), i32(wid.y * 4u + lid.y)), vec4<f32>(d2, 0.0, 0.0, 0.0));
-    smHiz[lid.y * 8u + lid.x] = d2;
-  }
-  workgroupBarrier();
-
-  if (lid.x < 2u && lid.y < 2u) {
-    let lx = lid.x * 2u;
-    let ly = lid.y * 2u;
-    var d3 = smHiz[ly * 8u + lx];
-    d3 = max(d3, smHiz[ly * 8u + lx + 1u]);
-    d3 = max(d3, smHiz[(ly + 1u) * 8u + lx]);
-    d3 = max(d3, smHiz[(ly + 1u) * 8u + lx + 1u]);
-    textureStore(dstMipTex3, vec2<i32>(i32(wid.x * 2u + lid.x), i32(wid.y * 2u + lid.y)), vec4<f32>(d3, 0.0, 0.0, 0.0));
-    smHiz[lid.y * 8u + lid.x] = d3;
-  }
-  workgroupBarrier();
-
-  if (lid.x == 0u && lid.y == 0u) {
-    let d4 = max(max(smHiz[0u], smHiz[1u]), max(smHiz[8u], smHiz[9u]));
-    textureStore(dstMipTex4, vec2<i32>(i32(wid.x), i32(wid.y)), vec4<f32>(d4, 0.0, 0.0, 0.0));
-  }
+  storeFourMips(gid, wid, lid, d);
 }
 
 // Single-pass 4-mip initial Hi-Z builder (depthTex -> mip0 + mip1 + mip2 + mip3 via 256B LDS):
@@ -119,50 +119,5 @@ fn build_mip0_4(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  let shiftX = firstLeadingBit(params.dstWidth);
-  let shiftY = firstLeadingBit(params.dstHeight);
-  let sx0 = (gid.x * params.srcWidth) >> shiftX;
-  let sy0 = (gid.y * params.srcHeight) >> shiftY;
-  let sx1 = min(params.srcWidth - 1u, (((gid.x + 1u) * params.srcWidth + params.dstWidth - 1u) >> shiftX) - 1u);
-  let sy1 = min(params.srcHeight - 1u, (((gid.y + 1u) * params.srcHeight + params.dstHeight - 1u) >> shiftY) - 1u);
-
-  var d = 0.0;
-  for (var sy = sy0; sy <= sy1; sy = sy + 1u) {
-    for (var sx = sx0; sx <= sx1; sx = sx + 1u) {
-      d = max(d, textureLoad(srcDepthTex, vec2<i32>(i32(sx), i32(sy)), 0));
-    }
-  }
-  textureStore(dstMipTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(d, 0.0, 0.0, 0.0));
-
-  smHiz[lid.y * 8u + lid.x] = d;
-  workgroupBarrier();
-
-  if (lid.x < 4u && lid.y < 4u) {
-    let lx = lid.x * 2u;
-    let ly = lid.y * 2u;
-    var d1 = smHiz[ly * 8u + lx];
-    d1 = max(d1, smHiz[ly * 8u + lx + 1u]);
-    d1 = max(d1, smHiz[(ly + 1u) * 8u + lx]);
-    d1 = max(d1, smHiz[(ly + 1u) * 8u + lx + 1u]);
-    textureStore(dstMipTex2, vec2<i32>(i32(wid.x * 4u + lid.x), i32(wid.y * 4u + lid.y)), vec4<f32>(d1, 0.0, 0.0, 0.0));
-    smHiz[lid.y * 8u + lid.x] = d1;
-  }
-  workgroupBarrier();
-
-  if (lid.x < 2u && lid.y < 2u) {
-    let lx = lid.x * 2u;
-    let ly = lid.y * 2u;
-    var d2 = smHiz[ly * 8u + lx];
-    d2 = max(d2, smHiz[ly * 8u + lx + 1u]);
-    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx]);
-    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx + 1u]);
-    textureStore(dstMipTex3, vec2<i32>(i32(wid.x * 2u + lid.x), i32(wid.y * 2u + lid.y)), vec4<f32>(d2, 0.0, 0.0, 0.0));
-    smHiz[lid.y * 8u + lid.x] = d2;
-  }
-  workgroupBarrier();
-
-  if (lid.x == 0u && lid.y == 0u) {
-    let d3 = max(max(smHiz[0u], smHiz[1u]), max(smHiz[8u], smHiz[9u]));
-    textureStore(dstMipTex4, vec2<i32>(i32(wid.x), i32(wid.y)), vec4<f32>(d3, 0.0, 0.0, 0.0));
-  }
+  storeFourMips(gid, wid, lid, footprintMaxDepth(gid));
 }

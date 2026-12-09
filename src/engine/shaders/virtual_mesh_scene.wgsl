@@ -2399,8 +2399,7 @@ struct FloorOut {
 
 @vertex
 fn vs_scene_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
-  let ext = max(clight.extraParams2.x, 420.0);
-  let camSnap = floor(clight.camPosAndTime.xz / 64.0) * 64.0;
+  let ext = clight.extraParams2.x;
   let corners = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0),
     vec2<f32>(-1.0,  1.0),
@@ -2409,7 +2408,12 @@ fn vs_scene_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
     vec2<f32>( 1.0,  1.0),
     vec2<f32>( 1.0, -1.0)
   );
-  let p = camSnap + corners[vid] * ext;
+  // Original showcase footprint: x = [-420, 420], z = [-420, 260].
+  var p = vec2<f32>(0.0, -80.0) + corners[vid] * vec2<f32>(420.0, 340.0);
+  if (ext > 0.0) {
+    let camSnap = floor(clight.camPosAndTime.xz / 64.0) * 64.0;
+    p = camSnap + corners[vid] * ext;
+  }
   let wp = vec3<f32>(p.x, clight.sceneParams.y, p.y);
   var out: FloorOut;
   out.clipPos = clight.viewProj * vec4<f32>(wp, 1.0);
