@@ -122,6 +122,12 @@ interface SceneAssetGroup {
   localRad: number;
   localParentRad: number;
   instanceWorldSpheres: Float32Array;
+  groupMinX: number;
+  groupMinY: number;
+  groupMinZ: number;
+  groupMaxX: number;
+  groupMaxY: number;
+  groupMaxZ: number;
   instanceParentRadii: Float32Array;
   instanceMaxScales: Float32Array;
   lodCutoffsWgX: Uint32Array;
@@ -442,11 +448,28 @@ export class VirtualMeshSceneRenderer {
   private lightUniformF32 = new Float32Array(LIGHT_UNIFORM_BYTES / 4);
   private gtaoAllUBuf!: GPUBuffer;
   private gtaoAllF32 = new Float32Array((GTAO_PARAM_STRIDE * 3) / 4);
+  private gtaoDirtyValid = false;
+  private gtaoLastP0 = Number.NaN;
+  private gtaoLastP5 = Number.NaN;
+  private gtaoLastP10 = Number.NaN;
+  private gtaoLastP14 = Number.NaN;
+  private gtaoLastW = 0;
+  private gtaoLastH = 0;
+  private gtaoLastHalfW = 0;
+  private gtaoLastHalfH = 0;
   private volParamBuf!: GPUBuffer;
   private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
   private triCullParamBuf!: GPUBuffer;
   private triCullParamF32 = new Float32Array(TRI_CULL_PARAM_BYTES / 4);
   private triCullParamU32 = new Uint32Array(this.triCullParamF32.buffer);
+  private triCullDirtyValid = false;
+  private triCullLastW = 0;
+  private triCullLastH = 0;
+  private triCullLastHizW = 0;
+  private triCullLastHizH = 0;
+  private triCullLastMaxMip = -1;
+  private triCullLastEnableHiz = -1;
+  private triCullLastMaxSurv = 0;
   private frustumVertBuf!: GPUBuffer;
 
   // Bind Group Layouts
@@ -537,7 +560,11 @@ export class VirtualMeshSceneRenderer {
   // skips bit-identical cull_scene + tri_cull_scene + build_hiz when camera, residency & settings are static,
   // while still running full VisBuffer raster, GTAO, PBR resolve, water/Aurora, volumetrics & post every frame!)
   private stationaryCullSettled = 0;
-  private lastCullSignature = '';
+  private lastCullErrThresh = Number.NaN;
+  private lastCullFlags31 = -1;
+  private lastCullVisMode = -1;
+  private lastCullW = 0;
+  private lastCullH = 0;
   private lastCullEvictions = -1;
 
   // Frozen LOD camera snapshot
@@ -1694,13 +1721,26 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         const instanceWorldSpheres = new Float32Array(list.length * 4);
         const instanceMaxScales = new Float32Array(list.length);
+        let groupMinX = Infinity, groupMinY = Infinity, groupMinZ = Infinity;
+        let groupMaxX = -Infinity, groupMaxY = -Infinity, groupMaxZ = -Infinity;
         for (let i = 0; i < list.length; i++) {
           const off = i * 40;
-          instanceWorldSpheres[i * 4 + 0] = instF32[off + 36];
-          instanceWorldSpheres[i * 4 + 1] = instF32[off + 37];
-          instanceWorldSpheres[i * 4 + 2] = instF32[off + 38];
-          instanceWorldSpheres[i * 4 + 3] = instF32[off + 39];
+          const sx = instF32[off + 36];
+          const sy = instF32[off + 37];
+          const sz = instF32[off + 38];
+          const sr = instF32[off + 39];
+          instanceWorldSpheres[i * 4 + 0] = sx;
+          instanceWorldSpheres[i * 4 + 1] = sy;
+          instanceWorldSpheres[i * 4 + 2] = sz;
+          instanceWorldSpheres[i * 4 + 3] = sr;
           instanceMaxScales[i] = instF32[off + 32];
+          const rPad = sr * 1.02;
+          if (sx - rPad < groupMinX) groupMinX = sx - rPad;
+          if (sy - rPad < groupMinY) groupMinY = sy - rPad;
+          if (sz - rPad < groupMinZ) groupMinZ = sz - rPad;
+          if (sx + rPad > groupMaxX) groupMaxX = sx + rPad;
+          if (sy + rPad > groupMaxY) groupMaxY = sy + rPad;
+          if (sz + rPad > groupMaxZ) groupMaxZ = sz + rPad;
         }
 
         // Exact triangle-bucket counts + conservative parent-sphere radius + exact LOD prefix-cutoff table!
@@ -1918,6 +1958,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           localRad: lRad,
           localParentRad,
           instanceWorldSpheres,
+          groupMinX,
+          groupMinY,
+          groupMinZ,
+          groupMaxX,
+          groupMaxY,
+          groupMaxZ,
           instanceParentRadii,
           instanceMaxScales,
           lodCutoffsWgX,
@@ -2819,6 +2865,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     g.instanceWorldSpheres[sOff + 1] = wcy;
     g.instanceWorldSpheres[sOff + 2] = wcz;
     g.instanceWorldSpheres[sOff + 3] = wRad;
+    const rPadDyn = wRad * 1.02;
+    if (wcx - rPadDyn < g.groupMinX) g.groupMinX = wcx - rPadDyn;
+    if (wcy - rPadDyn < g.groupMinY) g.groupMinY = wcy - rPadDyn;
+    if (wcz - rPadDyn < g.groupMinZ) g.groupMinZ = wcz - rPadDyn;
+    if (wcx + rPadDyn > g.groupMaxX) g.groupMaxX = wcx + rPadDyn;
+    if (wcy + rPadDyn > g.groupMaxY) g.groupMaxY = wcy + rPadDyn;
+    if (wcz + rPadDyn > g.groupMaxZ) g.groupMaxZ = wcz + rPadDyn;
     g.instanceMaxScales[instanceIndex] = maxScale;
     g.instanceParentRadii[instanceIndex] = g.localParentRad * maxScale * 1.01;
 
@@ -2993,17 +3046,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.tourActive = false;
     const prevEye = camera.eyePos;
     const prevTgt = camera.target;
-    const eyeDelta = Math.hypot(eye[0] - prevEye[0], eye[1] - prevEye[1], eye[2] - prevEye[2]);
+    const edx = eye[0] - prevEye[0], edy = eye[1] - prevEye[1], edz = eye[2] - prevEye[2];
+    const eyeDelta = Math.sqrt(edx * edx + edy * edy + edz * edz);
     let pfx = prevTgt[0] - prevEye[0];
     let pfy = prevTgt[1] - prevEye[1];
     let pfz = prevTgt[2] - prevEye[2];
-    const pfLen = Math.hypot(pfx, pfy, pfz) || 1;
+    const pfLen = Math.sqrt(pfx * pfx + pfy * pfy + pfz * pfz) || 1;
     pfx /= pfLen; pfy /= pfLen; pfz /= pfLen;
 
     const dx = eye[0] - target[0];
     const dy = eye[1] - target[1];
     const dz = eye[2] - target[2];
-    const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const dist = Math.max(0.8, Math.sqrt(dx * dx + dy * dy + dz * dz));
     const nfx = -dx / dist;
     const nfy = -dy / dist;
     const nfz = -dz / dist;
@@ -3024,17 +3078,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Only invalidate previous-frame Hi-Z on genuine camera cuts/teleports; preserve Hi-Z across smooth flight!
     const prevEye = camera.eyePos;
     const prevTgt = camera.target;
-    const eyeDelta = Math.hypot(eye[0] - prevEye[0], eye[1] - prevEye[1], eye[2] - prevEye[2]);
+    const edx = eye[0] - prevEye[0], edy = eye[1] - prevEye[1], edz = eye[2] - prevEye[2];
+    const eyeDelta = Math.sqrt(edx * edx + edy * edy + edz * edz);
     let pfx = prevTgt[0] - prevEye[0];
     let pfy = prevTgt[1] - prevEye[1];
     let pfz = prevTgt[2] - prevEye[2];
-    const pfLen = Math.hypot(pfx, pfy, pfz) || 1;
+    const pfLen = Math.sqrt(pfx * pfx + pfy * pfy + pfz * pfz) || 1;
     pfx /= pfLen; pfy /= pfLen; pfz /= pfLen;
 
     const dx = eye[0] - target[0];
     const dy = eye[1] - target[1];
     const dz = eye[2] - target[2];
-    const dist = Math.max(0.8, Math.hypot(dx, dy, dz));
+    const dist = Math.max(0.8, Math.sqrt(dx * dx + dy * dy + dz * dz));
     const nfx = -dx / dist;
     const nfy = -dy / dist;
     const nfz = -dz / dist;
@@ -3235,24 +3290,44 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const p30 = frustumPlanes[12], p31 = frustumPlanes[13], p32 = frustumPlanes[14], p33 = frustumPlanes[15];
       const p40 = frustumPlanes[16], p41 = frustumPlanes[17], p42 = frustumPlanes[18], p43 = frustumPlanes[19];
       const p50 = frustumPlanes[20], p51 = frustumPlanes[21], p52 = frustumPlanes[22], p53 = frustumPlanes[23];
-      for (let i = 0; i < nInst; i++) {
-        const o = i * 4;
-        const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
+
+      // Group-level conservative AABB reject for multi-instance asset groups (skips entire off-screen groups in 1 test!)
+      let groupVisible = true;
+      if (nInst > 3) {
+        const minX = g.groupMinX, minY = g.groupMinY, minZ = g.groupMinZ;
+        const maxX = g.groupMaxX, maxY = g.groupMaxY, maxZ = g.groupMaxZ;
         if (
-          p00 * cx + p01 * cy + p02 * cz + p03 >= rPad &&
-          p10 * cx + p11 * cy + p12 * cz + p13 >= rPad &&
-          p20 * cx + p21 * cy + p22 * cz + p23 >= rPad &&
-          p30 * cx + p31 * cy + p32 * cz + p33 >= rPad &&
-          p40 * cx + p41 * cy + p42 * cz + p43 >= rPad &&
-          p50 * cx + p51 * cy + p52 * cz + p53 >= rPad
+          p40 * (p40 >= 0 ? maxX : minX) + p41 * (p41 >= 0 ? maxY : minY) + p42 * (p42 >= 0 ? maxZ : minZ) + p43 < 0 ||
+          p00 * (p00 >= 0 ? maxX : minX) + p01 * (p01 >= 0 ? maxY : minY) + p02 * (p02 >= 0 ? maxZ : minZ) + p03 < 0 ||
+          p10 * (p10 >= 0 ? maxX : minX) + p11 * (p11 >= 0 ? maxY : minY) + p12 * (p12 >= 0 ? maxZ : minZ) + p13 < 0 ||
+          p50 * (p50 >= 0 ? maxX : minX) + p51 * (p51 >= 0 ? maxY : minY) + p52 * (p52 >= 0 ? maxZ : minZ) + p53 < 0 ||
+          p20 * (p20 >= 0 ? maxX : minX) + p21 * (p21 >= 0 ? maxY : minY) + p22 * (p22 >= 0 ? maxZ : minZ) + p23 < 0 ||
+          p30 * (p30 >= 0 ? maxX : minX) + p31 * (p31 >= 0 ? maxY : minY) + p32 * (p32 >= 0 ? maxZ : minZ) + p33 < 0
         ) {
-          if (visCount >= 128) {
-            // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
-            useCompact = 0;
-            visCount = nInst;
-            break;
+          groupVisible = false;
+        }
+      }
+      if (groupVisible) {
+        // Test NEAR (p4) first -> rejects ~50% behind-camera instances on the very first dot product!
+        for (let i = 0; i < nInst; i++) {
+          const o = i * 4;
+          const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
+          if (
+            p40 * cx + p41 * cy + p42 * cz + p43 >= rPad &&
+            p00 * cx + p01 * cy + p02 * cz + p03 >= rPad &&
+            p10 * cx + p11 * cy + p12 * cz + p13 >= rPad &&
+            p50 * cx + p51 * cy + p52 * cz + p53 >= rPad &&
+            p20 * cx + p21 * cy + p22 * cz + p23 >= rPad &&
+            p30 * cx + p31 * cy + p32 * cz + p33 >= rPad
+          ) {
+            if (visCount >= 128) {
+              // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
+              useCompact = 0;
+              visCount = nInst;
+              break;
+            }
+            visU16[visCount++] = i;
           }
-          visU16[visCount++] = i;
         }
       }
       if (visCount === 0) {
@@ -3298,6 +3373,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
       const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
 
+      const sameRenderEye =
+        !isShadow &&
+        renderEye[0] === ceX &&
+        renderEye[1] === ceY &&
+        renderEye[2] === ceZ;
+      const dists = this.instSortDist;
+
       maxWgX = 0;
       for (let s = 0; s < visCount; s++) {
         const i = visU16[s];
@@ -3310,7 +3392,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           const dx = sp[o] - ceX;
           const dy = sp[o + 1] - ceY;
           const dz = sp[o + 2] - ceZ;
-          const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) - pRads[i];
+          const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
+          if (sameRenderEye) dists[s] = dCenter - sp[o + 3];
+          const dist = dCenter - pRads[i];
           const minDist = dist > 0.08 ? dist : 0.08;
           errFactor = (mScales[i] * invThresh) / minDist;
         }
@@ -3342,14 +3426,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Front-to-back per-instance insertion sort within every multi-instance asset group (< 0.0005ms, 0 GC!):
       // near instances append to visibleList first -> maximizes GPU Early-Z rejection inside visPass!
       if (!isShadow && visCount > 1) {
-        const dists = this.instSortDist;
-        const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
-        for (let k = 0; k < visCount; k++) {
-          const o = visU16[k] * 4;
-          const dx = sp[o] - reX;
-          const dy = sp[o + 1] - reY;
-          const dz = sp[o + 2] - reZ;
-          dists[k] = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+        if (!sameRenderEye) {
+          const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
+          for (let k = 0; k < visCount; k++) {
+            const o = visU16[k] * 4;
+            const dx = sp[o] - reX;
+            const dy = sp[o + 1] - reY;
+            const dz = sp[o + 2] - reZ;
+            dists[k] = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+          }
         }
         for (let k = 1; k < visCount; k++) {
           const dKey = dists[k];
@@ -3447,7 +3532,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const hdrView = postProcessor.ensureHdrTarget(width, height, targets.volHalfView);
 
     const rawSun = this.scene.sunDir;
-    const sunLen = Math.hypot(rawSun[0], rawSun[1], rawSun[2]) || 1.0;
+    const sunLen = Math.sqrt(rawSun[0] * rawSun[0] + rawSun[1] * rawSun[1] + rawSun[2] * rawSun[2]) || 1.0;
     const sunDir: Vec3 = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen];
     const useFrozen = settings.freezeLodCamera;
     const cullEye = useFrozen ? this.frozenCullEye : camera.eyePos;
@@ -3542,11 +3627,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     ];
     shadowHalfExt = Math.round(shadowHalfExt / 4.0) * 4.0;
 
-    const shadowMovedDist = Math.hypot(
-      shadowFocus[0] - this.lastShadowFocus[0],
-      shadowFocus[1] - this.lastShadowFocus[1],
-      shadowFocus[2] - this.lastShadowFocus[2]
-    );
+    const smdx = shadowFocus[0] - this.lastShadowFocus[0];
+    const smdy = shadowFocus[1] - this.lastShadowFocus[1];
+    const smdz = shadowFocus[2] - this.lastShadowFocus[2];
+    const shadowMovedDist = Math.sqrt(smdx * smdx + smdy * smdy + smdz * smdz);
     const cameraInMotion = moved || this.hizMotionFrames > 0;
     if (totalPagesInstalled > 0) {
       this.shadowPendingInstallRefresh = true;
@@ -3651,21 +3735,42 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     lf[75] = this.dynamicParams2[2];
     this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
 
-    // Coalesced single-IPC writeBuffer for all 3 GTAO passes (raw, blurH, blurV)!
-    mat4Invert(this.invProjMat, camera.projMatrix);
-    const gf = this.gtaoAllF32;
-    const fillGtaoSlice = (f32Off: number, dirX: number, dirY: number) => {
-      gf.set(this.invProjMat, f32Off);
-      gf[f32Off + 16] = width; gf[f32Off + 17] = height; gf[f32Off + 18] = targets.halfW; gf[f32Off + 19] = targets.halfH;
-      gf[f32Off + 20] = 1.85; // 1.85m world-space contact & crevice occlusion radius
-      gf[f32Off + 21] = 1.38; // Crevice ambient occlusion intensity
-      gf[f32Off + 22] = dirX; gf[f32Off + 23] = dirY;
-    };
-    const gStrideF32 = GTAO_PARAM_STRIDE >>> 2;
-    fillGtaoSlice(0, 0, 0);
-    fillGtaoSlice(gStrideF32, 1, 0);
-    fillGtaoSlice(gStrideF32 * 2, 0, 1);
-    this.device.queue.writeBuffer(this.gtaoAllUBuf, 0, gf);
+    // Dirty-checked coalesced single-IPC writeBuffer for all 3 GTAO passes (skips mat4Invert + writeBuffer when proj/res unchanged!)
+    const pm = camera.projMatrix;
+    if (
+      !this.gtaoDirtyValid ||
+      pm[0] !== this.gtaoLastP0 ||
+      pm[5] !== this.gtaoLastP5 ||
+      pm[10] !== this.gtaoLastP10 ||
+      pm[14] !== this.gtaoLastP14 ||
+      width !== this.gtaoLastW ||
+      height !== this.gtaoLastH ||
+      targets.halfW !== this.gtaoLastHalfW ||
+      targets.halfH !== this.gtaoLastHalfH
+    ) {
+      mat4Invert(this.invProjMat, pm);
+      const gf = this.gtaoAllF32;
+      const gStrideF32 = GTAO_PARAM_STRIDE >>> 2;
+      for (let s = 0; s < 3; s++) {
+        const o = s * gStrideF32;
+        gf.set(this.invProjMat, o);
+        gf[o + 16] = width; gf[o + 17] = height; gf[o + 18] = targets.halfW; gf[o + 19] = targets.halfH;
+        gf[o + 20] = 1.85; // 1.85m world-space contact & crevice occlusion radius
+        gf[o + 21] = 1.38; // Crevice ambient occlusion intensity
+        gf[o + 22] = s === 1 ? 1 : 0;
+        gf[o + 23] = s === 2 ? 1 : 0;
+      }
+      this.device.queue.writeBuffer(this.gtaoAllUBuf, 0, gf);
+      this.gtaoDirtyValid = true;
+      this.gtaoLastP0 = pm[0];
+      this.gtaoLastP5 = pm[5];
+      this.gtaoLastP10 = pm[10];
+      this.gtaoLastP14 = pm[14];
+      this.gtaoLastW = width;
+      this.gtaoLastH = height;
+      this.gtaoLastHalfW = targets.halfW;
+      this.gtaoLastHalfH = targets.halfH;
+    }
 
     // Update Volumetric Light Scattering uniform buffers
     const vf = this.volParamF32;
@@ -3687,7 +3792,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // for >= 2 settled frames and no feedback readback is due, sceneVisibleBuf + sceneOutTrisBuf + hizTex are
     // 100% bit-identical -> skip redundant cull_scene + tri_cull_scene + build_hiz + 16KB uniform upload!
     const curEvictions = this.sharedArena?.totalEvictions ?? 0;
-    const cullSig = `${settings.errorThresholdPx}|${cullFlags & 31}|${settings.visMode}|${width}x${height}`;
+    const cullFlags31 = cullFlags & 31;
+    const cullSigUnchanged =
+      settings.errorThresholdPx === this.lastCullErrThresh &&
+      cullFlags31 === this.lastCullFlags31 &&
+      settings.visMode === this.lastCullVisMode &&
+      width === this.lastCullW &&
+      height === this.lastCullH;
     const cullInputsStatic =
       !moved &&
       !cameraInMotion &&
@@ -3697,7 +3808,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       totalPagesInstalled === 0 &&
       curEvictions === this.lastCullEvictions &&
       settings.visMode !== 4 &&
-      cullSig === this.lastCullSignature &&
+      cullSigUnchanged &&
       this.prevHizValid &&
       this.isAllConverged();
     if (!cullInputsStatic) {
@@ -3712,7 +3823,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const mainFallbackGroups = this.mainFallbackGroupsScratch;
     mainFallbackGroups.length = 0;
     if (!skipStaticCull) {
-      this.lastCullSignature = cullSig;
+      this.lastCullErrThresh = settings.errorThresholdPx;
+      this.lastCullFlags31 = cullFlags31;
+      this.lastCullVisMode = settings.visMode;
+      this.lastCullW = width;
+      this.lastCullH = height;
       this.lastCullEvictions = curEvictions;
       if (cullInputsStatic) {
         this.stationaryCullSettled++;
@@ -3913,19 +4028,39 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       sortedVisGroups.sort(cmpVisSortEntry);
 
-      // Update per-triangle compute culling parameters (32 bytes)
-      this.triCullParamF32[0] = width;
-      this.triCullParamF32[1] = height;
-      this.triCullParamU32[2] = targets.hizW0;
-      this.triCullParamU32[3] = targets.hizH0;
-      this.triCullParamU32[4] = Math.max(0, targets.hizMipCount - 1);
+      // Update per-triangle compute culling parameters (32 bytes, dirty-checked -> 0 IPC on static config frames!)
+      const triMaxMip = Math.max(0, targets.hizMipCount - 1);
       const enableTriHiZ =
         useHiZ && !cameraInMotion && !useFrozen && this.frameIndex - this.lastInstallFrame >= 2 ? 1 : 0;
-      this.triCullParamU32[5] = enableTriHiZ;
-      this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
-      this.triCullParamU32[7] = this.maxGlobalSurvTris;
-      uploadedBytes += TRI_CULL_PARAM_BYTES;
-      this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+      if (
+        !this.triCullDirtyValid ||
+        width !== this.triCullLastW ||
+        height !== this.triCullLastH ||
+        targets.hizW0 !== this.triCullLastHizW ||
+        targets.hizH0 !== this.triCullLastHizH ||
+        triMaxMip !== this.triCullLastMaxMip ||
+        enableTriHiZ !== this.triCullLastEnableHiz ||
+        this.maxGlobalSurvTris !== this.triCullLastMaxSurv
+      ) {
+        this.triCullParamF32[0] = width;
+        this.triCullParamF32[1] = height;
+        this.triCullParamU32[2] = targets.hizW0;
+        this.triCullParamU32[3] = targets.hizH0;
+        this.triCullParamU32[4] = triMaxMip;
+        this.triCullParamU32[5] = enableTriHiZ;
+        this.triCullParamU32[6] = MAX_GLOBAL_VIS_CLUSTERS;
+        this.triCullParamU32[7] = this.maxGlobalSurvTris;
+        uploadedBytes += TRI_CULL_PARAM_BYTES;
+        this.device.queue.writeBuffer(this.triCullParamBuf, 0, this.triCullParamF32);
+        this.triCullDirtyValid = true;
+        this.triCullLastW = width;
+        this.triCullLastH = height;
+        this.triCullLastHizW = targets.hizW0;
+        this.triCullLastHizH = targets.hizH0;
+        this.triCullLastMaxMip = triMaxMip;
+        this.triCullLastEnableHiz = enableTriHiZ;
+        this.triCullLastMaxSurv = this.maxGlobalSurvTris;
+      }
 
       // Single-command clear across ALL asset group request regions (leaving pageLastUsed untouched!)
       if (this.sceneAllFeedbackBuf && this.totalFeedbackReqBytes > 0) {
