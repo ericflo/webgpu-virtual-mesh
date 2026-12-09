@@ -2908,10 +2908,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
    */
   setStreamingLookaheadPos(pos: Vec3 | null, options?: StreamingLookaheadOptions): void {
     if (!pos) {
-      if (this.hasLookahead) {
-        this.hasLookahead = false;
-        this.lookaheadDirty = true;
-      }
+      this.hasLookahead = false;
       return;
     }
     const maxR = options?.maxRadius ?? 260.0;
@@ -3697,20 +3694,20 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
-    // skip 150K+ unused debug-counter L2 atomics while feedback frames report 100% exact stats!
+    // skip stat counters & GPU->CPU readback IPC while converging/lookahead frames still run at full 60 Hz!
     const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
-    let anyActiveFb = this.cameraMovingFrames > 0 || this.frameIndex < 35 || moved || this.lookaheadDirty;
-    if (!anyActiveFb) {
+    let anyUnconverged = this.frameIndex < 35 || this.lookaheadDirty;
+    if (!anyUnconverged) {
       for (let gi = 0; gi < this.groups.length; gi++) {
         const g = this.groups[gi];
         const fb = this.feedbackRing?.getLatest(gi) ?? null;
         if (!g.streaming.isConverged() || (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap)) {
-          anyActiveFb = true;
+          anyUnconverged = true;
           break;
         }
       }
     }
-    const fbInterval = anyActiveFb ? 1 : 16;
+    const fbInterval = anyUnconverged ? 1 : (this.cameraMovingFrames > 0 || moved) ? 4 : 16;
     const willReadFeedback = this.feedbackRing?.canEncode(this.frameIndex, fbInterval) ?? false;
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
