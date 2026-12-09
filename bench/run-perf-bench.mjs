@@ -103,7 +103,10 @@ async function run() {
 
   // Load real live interactive app (real requestAnimationFrame + real GPU pacing!)
   await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
-  await page.waitForFunction(() => Boolean(window.__vgmBench?.getTelemetry?.()), { timeout: 30000 });
+  await page.waitForFunction(() => Boolean(window.__vgmBench?.getTelemetry?.()), undefined, { timeout: 30000 });
+  if (!await page.evaluate(() => window.__vgmBench.renderer.hasTimestampQuery)) {
+    throw new Error('The GPU performance benchmark requires timestamp-query support.');
+  }
 
   // =========================================================================
   // PHASE A: Full 7-Pass GPU Breakdown & Steady-State Capacity (1440x840)
@@ -179,6 +182,9 @@ async function run() {
       };
     });
 
+    if (!sample.totGpu.length || !sample.visTris) {
+      throw new Error(`No GPU timings or visible geometry for ${v.label}.`);
+    }
     const gpuMed = percentile(sample.totGpu, 50);
     const row = {
       label: v.label,
@@ -213,14 +219,19 @@ async function run() {
 
   for (const fw of FLIGHT_WORLDS) {
     await page.evaluate(async ({ world, budgetMB }) => {
+      // Loading a world in the live demo selects its default pool budget.
+      await window.__vgmBench.loadAsset(world);
       window.__vgmBench.setSettings({
         memoryBudgetMB: budgetMB,
         errorThresholdPx: 1.0,
         visMode: 0,
         netSim: { delayMs: 0, kbps: 0 },
       });
-      await window.__vgmBench.loadAsset(world);
       window.__vgmBench.renderer.sceneRenderer?.resetPoolsToRoot();
+      const poolBytes = window.__vgmBench.getTelemetry()?.pool.poolAllocatedBytes;
+      if (poolBytes !== budgetMB * 1024 * 1024) {
+        throw new Error(`Unexpected pool allocation for ${world}: ${poolBytes} bytes`);
+      }
     }, fw);
 
     const res = await page.evaluate(async ({ waypoints }) => {
@@ -280,11 +291,13 @@ async function run() {
     const hitch25 = res.rafDeltaMs.filter((x) => x > 25.0).length;
     const hitch40 = res.rafDeltaMs.filter((x) => x > 40.0).length;
     const hitch60 = res.rafDeltaMs.filter((x) => x > 60.0).length;
+    if (!res.gpuMs.length) throw new Error(`No GPU timings for the ${fw.world} flight.`);
     const gpuP50 = percentile(res.gpuMs, 50);
     const gpuP95 = percentile(res.gpuMs, 95);
     const gpuMax = res.gpuMs.length ? Math.max(...res.gpuMs) : 0;
     const row = {
       world: fw.world,
+      budgetMB: fw.budgetMB,
       rafP50Ms: Number(percentile(res.rafDeltaMs, 50).toFixed(2)),
       rafP95Ms: Number(percentile(res.rafDeltaMs, 95).toFixed(2)),
       rafP99Ms: Number(percentile(res.rafDeltaMs, 99).toFixed(2)),
