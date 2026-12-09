@@ -187,6 +187,7 @@ export class VirtualMeshRenderer {
   private lastSteadyBypassCount = -1;
 
   // Optional GPU timestamp query ring (8 timestamps: 0-1 p1 cull, 2-3 p1 draw, 4-5 hiz+p2 cull, 6-7 p2 draw+hiz)
+  private gpuTimingEnabled = true;
   private querySet: GPUQuerySet | null = null;
   private queryResolveBuf: GPUBuffer | null = null;
   private queryReadSlots: Array<{ buf: GPUBuffer; busy: boolean }> = [];
@@ -1070,6 +1071,10 @@ export class VirtualMeshRenderer {
     this.settings.freezeLodCamera = freeze;
   }
 
+  setGpuTimingEnabled(enabled: boolean): void {
+    this.gpuTimingEnabled = Boolean(enabled);
+  }
+
   invalidateHiZ(): void {
     this.prevHizValid = false;
     this.stationarySteadyFrames = 0;
@@ -1184,7 +1189,7 @@ export class VirtualMeshRenderer {
 
       const canvasView = this.context.getCurrentTexture().createView();
       const timeSec = performance.now() * 0.001 - this.startTimeSec;
-      const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+      const useTimestamps = this.gpuTimingEnabled && this.hasTimestampQuery && this.querySet !== null;
       const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
       const recordTs = querySlotIdx >= 0;
 
@@ -1307,7 +1312,7 @@ export class VirtualMeshRenderer {
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
 
-    const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+    const useTimestamps = this.gpuTimingEnabled && this.hasTimestampQuery && this.querySet !== null;
     const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
     const recordTs = querySlotIdx >= 0;
     const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
@@ -1531,6 +1536,16 @@ export class VirtualMeshRenderer {
     return -1;
   }
 
+  private static tsDeltaMs(ts: BigUint64Array, a: number, b: number): number {
+    const t0 = ts[a];
+    const t1 = ts[b];
+    return t1 > t0 ? Number(t1 - t0) * 1e-6 : 0;
+  }
+
+  private static smoothTimingMs(prev: number | undefined, cur: number): number {
+    return prev === undefined || prev === 0 ? cur : prev * 0.8 + cur * 0.2;
+  }
+
   private readTimestampSlotAsync(
     slotIdx: number,
     twoPhase: boolean,
@@ -1543,72 +1558,62 @@ export class VirtualMeshRenderer {
       .mapAsync(GPUMapMode.READ)
       .then(() => {
         const ts = new BigUint64Array(slot.buf.getMappedRange());
-        const deltaMs = (a: number, b: number) => (ts[b] > ts[a] ? Number(ts[b] - ts[a]) * 1e-6 : 0);
-        const cullMs = sceneTsMask === 0 || (sceneTsMask & 1) !== 0 ? deltaMs(0, 1) : 0;
-        const p1RenderMs = sceneTsMask === 0 || (sceneTsMask & 2) !== 0 ? deltaMs(2, 3) : 0;
+        const cullMs = sceneTsMask === 0 || (sceneTsMask & 1) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 0, 1) : 0;
+        const p1RenderMs = sceneTsMask === 0 || (sceneTsMask & 2) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 2, 3) : 0;
         const hizMs =
           (twoPhase || hasGtaoSlot) && (sceneTsMask === 0 || (sceneTsMask & 4) !== 0)
-            ? deltaMs(4, 5)
+            ? VirtualMeshRenderer.tsDeltaMs(ts, 4, 5)
             : 0;
-        const p2RenderMs = twoPhase ? deltaMs(6, 7) : 0;
-        const shadowMs = (sceneTsMask & 8) !== 0 ? deltaMs(6, 7) : 0;
-        const prezMs = (sceneTsMask & 16) !== 0 ? deltaMs(8, 9) : 0;
-        const volMs = (sceneTsMask & 32) !== 0 ? deltaMs(10, 11) : 0;
-        const postMs = (sceneTsMask & 64) !== 0 ? deltaMs(12, 13) : 0;
+        const p2RenderMs = twoPhase ? VirtualMeshRenderer.tsDeltaMs(ts, 6, 7) : 0;
+        const shadowMs = (sceneTsMask & 8) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 6, 7) : 0;
+        const prezMs = (sceneTsMask & 16) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 8, 9) : 0;
+        const volMs = (sceneTsMask & 32) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 10, 11) : 0;
+        const postMs = (sceneTsMask & 64) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 12, 13) : 0;
         slot.buf.unmap();
         slot.busy = false;
 
         const renderMs = p1RenderMs + p2RenderMs;
-        const smooth = (prev: number | undefined, cur: number) =>
-          prev === undefined || prev === 0 ? cur : prev * 0.8 + cur * 0.2;
         if (cullMs < 500 && renderMs < 500 && hizMs < 500 && shadowMs < 500 && prezMs < 500 && volMs < 500 && postMs < 500) {
-          this.gpuTiming.cullMs = smooth(this.gpuTiming.cullMs, cullMs);
-          this.gpuTiming.hizMs = smooth(this.gpuTiming.hizMs, hizMs);
-          this.gpuTiming.renderMs = smooth(this.gpuTiming.renderMs, renderMs);
+          const gt = this.gpuTiming;
+          const raw = this.lastRawGpuTiming;
+          gt.cullMs = VirtualMeshRenderer.smoothTimingMs(gt.cullMs, cullMs);
+          gt.hizMs = VirtualMeshRenderer.smoothTimingMs(gt.hizMs, hizMs);
+          gt.renderMs = VirtualMeshRenderer.smoothTimingMs(gt.renderMs, renderMs);
+          raw.supported = true;
+          raw.cullMs = cullMs;
+          raw.hizMs = hizMs;
+          raw.renderMs = renderMs;
           if (sceneTsMask !== 0) {
             const rawShadow = (sceneTsMask & 8) !== 0 ? shadowMs : 0;
             const rawVol = (sceneTsMask & 32) !== 0 ? volMs : 0;
-            this.lastRawGpuTiming = {
-              supported: true,
-              cullMs,
-              hizMs,
-              renderMs,
-              shadowMs: rawShadow,
-              prezMs,
-              volMs: rawVol,
-              postMs,
-              totalGpuMs: cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs,
-            };
-            this.gpuTiming.shadowMs = (sceneTsMask & 8) !== 0 ? smooth(this.gpuTiming.shadowMs, shadowMs) : (this.gpuTiming.shadowMs ?? 0) * 0.8;
-            this.gpuTiming.prezMs = smooth(this.gpuTiming.prezMs, prezMs);
-            this.gpuTiming.volMs = (sceneTsMask & 32) !== 0 ? smooth(this.gpuTiming.volMs, volMs) : 0;
-            this.gpuTiming.postMs = smooth(this.gpuTiming.postMs, postMs);
-            this.gpuTiming.totalGpuMs =
-              this.gpuTiming.cullMs +
-              (this.gpuTiming.shadowMs ?? 0) +
-              (this.gpuTiming.prezMs ?? 0) +
-              this.gpuTiming.hizMs +
-              this.gpuTiming.renderMs +
-              (this.gpuTiming.volMs ?? 0) +
-              (this.gpuTiming.postMs ?? 0);
+            raw.shadowMs = rawShadow;
+            raw.prezMs = prezMs;
+            raw.volMs = rawVol;
+            raw.postMs = postMs;
+            raw.totalGpuMs = cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs;
+            gt.shadowMs = (sceneTsMask & 8) !== 0 ? VirtualMeshRenderer.smoothTimingMs(gt.shadowMs, shadowMs) : (gt.shadowMs ?? 0) * 0.8;
+            gt.prezMs = VirtualMeshRenderer.smoothTimingMs(gt.prezMs, prezMs);
+            gt.volMs = (sceneTsMask & 32) !== 0 ? VirtualMeshRenderer.smoothTimingMs(gt.volMs, volMs) : 0;
+            gt.postMs = VirtualMeshRenderer.smoothTimingMs(gt.postMs, postMs);
+            gt.totalGpuMs =
+              gt.cullMs +
+              (gt.shadowMs ?? 0) +
+              (gt.prezMs ?? 0) +
+              gt.hizMs +
+              gt.renderMs +
+              (gt.volMs ?? 0) +
+              (gt.postMs ?? 0);
           } else {
-            this.lastRawGpuTiming = {
-              supported: true,
-              cullMs,
-              hizMs,
-              renderMs,
-              shadowMs: 0,
-              prezMs: 0,
-              volMs: 0,
-              postMs: 0,
-              totalGpuMs: cullMs + hizMs + renderMs,
-            };
-            this.gpuTiming.shadowMs = 0;
-            this.gpuTiming.prezMs = 0;
-            this.gpuTiming.volMs = 0;
-            this.gpuTiming.postMs = 0;
-            this.gpuTiming.totalGpuMs =
-              this.gpuTiming.cullMs + this.gpuTiming.hizMs + this.gpuTiming.renderMs;
+            raw.shadowMs = 0;
+            raw.prezMs = 0;
+            raw.volMs = 0;
+            raw.postMs = 0;
+            raw.totalGpuMs = cullMs + hizMs + renderMs;
+            gt.shadowMs = 0;
+            gt.prezMs = 0;
+            gt.volMs = 0;
+            gt.postMs = 0;
+            gt.totalGpuMs = gt.cullMs + gt.hizMs + gt.renderMs;
           }
         }
       })

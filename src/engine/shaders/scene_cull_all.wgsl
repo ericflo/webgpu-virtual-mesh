@@ -370,8 +370,11 @@ fn cull_scene_all(
   let flags = allUniforms[groupIdx].u.params0.z;
   let maxVis = allUniforms[groupIdx].u.params0.w;
   let wantStats = (flags & 128u) != 0u;
-  let hizWord = allCtrl.groups[groupIdx].instHizMask[visSlot >> 5u];
-  let hizActive = ((hizWord >> (visSlot & 31u)) & 1u) != 0u;
+  let hizActive = select(
+    true,
+    ((allCtrl.groups[groupIdx].instHizMask[visSlot >> 5u] >> (visSlot & 31u)) & 1u) != 0u,
+    SPEC_ENABLE_HIZ
+  );
 
   var isVis = false;
   var savedSlot = 0u;
@@ -453,30 +456,29 @@ fn cull_scene_all(
     if (!isReady && waitingHizWarmup) { break; }
 
     let childGroupId = allClustersRaw[coldBase + 11u];
-    let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
-    var ownErrPx: f32;
-    if (ownErrRaw < 0.0) {
-      ownErrPx = 0.0;
-    } else if (ownErrRaw > 1e20) {
-      ownErrPx = 1e20;
-    } else {
-      let ownSphere = vec4<f32>(
-        bitcast<f32>(allClustersRaw[coldBase + 4u]),
-        bitcast<f32>(allClustersRaw[coldBase + 5u]),
-        bitcast<f32>(allClustersRaw[coldBase + 6u]),
-        bitcast<f32>(allClustersRaw[coldBase + 7u])
-      );
-      if (isUniformScale) {
-        let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
-        ownErrPx = (ownErrRaw * projScale) / dist;
-      } else {
-        let wOwnSphere = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
-        ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
+    var ownErrPx = 0.0;
+    var wantsFiner = false;
+    if (childGroupId != INVALID_GROUP) {
+      let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
+      if (ownErrRaw > 1e20) {
+        ownErrPx = 1e20;
+      } else if (ownErrRaw >= 0.0) {
+        let ownSphere = vec4<f32>(
+          bitcast<f32>(allClustersRaw[coldBase + 4u]),
+          bitcast<f32>(allClustersRaw[coldBase + 5u]),
+          bitcast<f32>(allClustersRaw[coldBase + 6u]),
+          bitcast<f32>(allClustersRaw[coldBase + 7u])
+        );
+        if (isUniformScale) {
+          let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
+          ownErrPx = (ownErrRaw * projScale) / dist;
+        } else {
+          let wOwnSphere = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
+          ownErrPx = projectError(ownErrRaw * sc, wOwnSphere, cullCamPos, projScale);
+        }
       }
+      wantsFiner = (ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId));
     }
-    let wantsFiner =
-      (childGroupId != INVALID_GROUP) &&
-      ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId)));
 
     var isFallback = false;
     if (isReady) {
@@ -709,29 +711,29 @@ fn cull_lookahead_all(
   let isReady = (slot != PAGE_NOT_RESIDENT) && ownGrpReady;
 
   let childGroupId = allClustersRaw[coldBase + 11u];
-  let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
-  var ownErrPx: f32;
-  if (ownErrRaw < 0.0) {
-    ownErrPx = 0.0;
-  } else if (ownErrRaw > 1e20) {
-    ownErrPx = 1e20;
-  } else {
-    let ownSphere = vec4<f32>(
-      bitcast<f32>(allClustersRaw[coldBase + 4u]),
-      bitcast<f32>(allClustersRaw[coldBase + 5u]),
-      bitcast<f32>(allClustersRaw[coldBase + 6u]),
-      bitcast<f32>(allClustersRaw[coldBase + 7u])
-    );
-    if (isUniformScale) {
-      let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
-      ownErrPx = (ownErrRaw * projScale) / dist;
-    } else {
-      let wOwn = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
-      ownErrPx = projectError(ownErrRaw * sc, wOwn, lookPos, projScale);
+  var ownErrPx = 0.0;
+  var wantsFiner = false;
+  if (childGroupId != INVALID_GROUP) {
+    let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
+    if (ownErrRaw > 1e20) {
+      ownErrPx = 1e20;
+    } else if (ownErrRaw >= 0.0) {
+      let ownSphere = vec4<f32>(
+        bitcast<f32>(allClustersRaw[coldBase + 4u]),
+        bitcast<f32>(allClustersRaw[coldBase + 5u]),
+        bitcast<f32>(allClustersRaw[coldBase + 6u]),
+        bitcast<f32>(allClustersRaw[coldBase + 7u])
+      );
+      if (isUniformScale) {
+        let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
+        ownErrPx = (ownErrRaw * projScale) / dist;
+      } else {
+        let wOwn = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
+        ownErrPx = projectError(ownErrRaw * sc, wOwn, lookPos, projScale);
+      }
     }
+    wantsFiner = ownErrPx > effThresh;
   }
-
-  let wantsFiner = (childGroupId != INVALID_GROUP) && (ownErrPx > effThresh);
   let prioScale = allUniforms[groupIdx].u.matExtra.x;
   let maxPrio = allUniforms[groupIdx].u.matExtra.z;
   let flags = allUniforms[groupIdx].u.params0.z;
@@ -1025,20 +1027,13 @@ fn cull_shadow_all(
   if (slot == PAGE_NOT_RESIDENT || !ownGrpReady) { return; }
 
   let childGroupId = allClustersRaw[coldBase + 11u];
-  let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
-  var ownErrPx: f32;
-  if (ownErrRaw < 0.0) {
-    ownErrPx = 0.0;
-  } else if (ownErrRaw > 1e20) {
-    ownErrPx = 1e20;
-  } else {
-    ownErrPx = ownErrRaw * sc * projScale;
+  if (childGroupId != INVALID_GROUP && (shadowStopLod == 0u || ownLod > shadowStopLod)) {
+    let ownErrRaw = bitcast<f32>(allClustersRaw[coldBase + 8u]);
+    let ownErrPx = select(select(ownErrRaw * sc * projScale, 0.0, ownErrRaw < 0.0), 1e20, ownErrRaw > 1e20);
+    if ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId))) {
+      if (isGroupReady(ptOff, groupBitsWordOff, childGroupId)) { return; }
+    }
   }
-  let wantsFiner =
-    (childGroupId != INVALID_GROUP) &&
-    (shadowStopLod == 0u || ownLod > shadowStopLod) &&
-    ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId)));
-  if (wantsFiner && isGroupReady(ptOff, groupBitsWordOff, childGroupId)) { return; }
 
   // Defer 64B model matrix load until after ~98% of clusters exit via LOD/residency checks!
   let model = allInstances[globalInstIdx].model;
