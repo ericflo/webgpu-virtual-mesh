@@ -72,8 +72,11 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let phase = henyeyGreenstein(cosTheta, 0.68) * 1.55 + 0.07;
 
   let jitter = ign(in.pos.xy);
-  let numSteps: i32 = 20;
-  let dt = marchDist * (1.0 / 20.0);
+  // Constant physical step spacing (~maxRayDist/20): far rays (>= maxRayDist) march full 20 steps
+  // (bit-exact!), while near/mid geometry (15-60m) marches 4-10 steps at identical or finer spacing!
+  let maxRay = max(vp.resInfo.z, 1.0);
+  let numSteps: i32 = clamp(i32(ceil(marchDist * (20.0 / maxRay))), 4, 20);
+  let dt = marchDist / f32(numSteps);
   let wStep = rayDir * dt;
 
   // 3x3 shadow-space ray step (skips w=0 column) using vertex-hoisted uvCam!
@@ -106,45 +109,44 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   var suvPos = suv0 + uvDir * f32(iStart);
   var wp = wp0 + wStep * f32(iStart);
   let uvDir2 = uvDir * 2.0;
+  let uvDir3 = uvDir * 3.0;
+  let uvDir4 = uvDir * 4.0;
   let wStep2 = wStep * 2.0;
+  let wStep3 = wStep * 3.0;
+  let wStep4 = wStep * 4.0;
   var accum = 0.0;
-  // 2-wide unrolled parallel shadow-fetch loop: keeps 2 shadowMapTex taps in flight per iteration
-  // before branching on lit0/lit1, hiding texture latency across ~5M shadow taps/frame (bit-exact)!
+  // 4-wide unrolled parallel shadow-fetch loop: keeps 4 shadowMapTex taps in flight per iteration
+  // before branching on lit0..lit3, maximizing texture MLP across Ampere & mobile GPUs!
   var i: i32 = iStart;
-  while (i + 1 <= iEnd) {
-    let lit0 = textureSampleCompareLevel(
-      shadowMapTex,
-      shadowCmpSampler,
-      suvPos.xy,
-      suvPos.z
-    );
+  while (i + 3 <= iEnd) {
     let suv1 = suvPos + uvDir;
-    let lit1 = textureSampleCompareLevel(
-      shadowMapTex,
-      shadowCmpSampler,
-      suv1.xy,
-      suv1.z
-    );
-    if (lit0 > 0.001) {
-      accum += lit0 * evalVolumetricZoneDensity(wp);
-    }
-    if (lit1 > 0.001) {
-      accum += lit1 * evalVolumetricZoneDensity(wp + wStep);
-    }
+    let suv2 = suvPos + uvDir2;
+    let suv3 = suvPos + uvDir3;
+    let lit0 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suvPos.xy, suvPos.z);
+    let lit1 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv1.xy, suv1.z);
+    let lit2 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv2.xy, suv2.z);
+    let lit3 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv3.xy, suv3.z);
+    if (lit0 > 0.001) { accum += lit0 * evalVolumetricZoneDensity(wp); }
+    if (lit1 > 0.001) { accum += lit1 * evalVolumetricZoneDensity(wp + wStep); }
+    if (lit2 > 0.001) { accum += lit2 * evalVolumetricZoneDensity(wp + wStep2); }
+    if (lit3 > 0.001) { accum += lit3 * evalVolumetricZoneDensity(wp + wStep3); }
+    suvPos += uvDir4;
+    wp += wStep4;
+    i += 4;
+  }
+  while (i + 1 <= iEnd) {
+    let suv1 = suvPos + uvDir;
+    let lit0 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suvPos.xy, suvPos.z);
+    let lit1 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv1.xy, suv1.z);
+    if (lit0 > 0.001) { accum += lit0 * evalVolumetricZoneDensity(wp); }
+    if (lit1 > 0.001) { accum += lit1 * evalVolumetricZoneDensity(wp + wStep); }
     suvPos += uvDir2;
     wp += wStep2;
     i += 2;
   }
   if (i <= iEnd) {
-    let lit = textureSampleCompareLevel(
-      shadowMapTex,
-      shadowCmpSampler,
-      suvPos.xy,
-      suvPos.z
-    );
-    if (lit > 0.001) {
-      accum += lit * evalVolumetricZoneDensity(wp);
-    }
+    let lit = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suvPos.xy, suvPos.z);
+    if (lit > 0.001) { accum += lit * evalVolumetricZoneDensity(wp); }
   }
 
   let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w;
