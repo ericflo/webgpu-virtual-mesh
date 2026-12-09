@@ -177,6 +177,8 @@ export interface CameraPose {
   fovYDeg?: number;
 }
 
+const DEFAULT_UP: Vec3 = [0, 1, 0];
+
 export class OrbitCamera {
   distance = 7.4;
   azimuth = 0.72;
@@ -207,11 +209,11 @@ export class OrbitCamera {
   readonly frustumPlanes = new Float32Array(24);
   readonly eyePos: Vec3 = [0, 0, 8];
 
-  setDirectLookAt(eye: Vec3, target: Vec3, up: Vec3 = [0, 1, 0], fovYDeg?: number): void {
+  setDirectLookAt(eye: Vec3, target: Vec3, up: Vec3 = DEFAULT_UP, fovYDeg?: number): void {
     this.directActive = true;
-    this.directEye = [eye[0], eye[1], eye[2]];
-    this.directTarget = [target[0], target[1], target[2]];
-    this.directUp = [up[0], up[1], up[2]];
+    this.directEye[0] = eye[0]; this.directEye[1] = eye[1]; this.directEye[2] = eye[2];
+    this.directTarget[0] = target[0]; this.directTarget[1] = target[1]; this.directTarget[2] = target[2];
+    this.directUp[0] = up[0]; this.directUp[1] = up[1]; this.directUp[2] = up[2];
     if (fovYDeg !== undefined) this.fovYDeg = fovYDeg;
   }
 
@@ -299,7 +301,7 @@ export class OrbitCamera {
     const prevEx = this.eyePos[0], prevEy = this.eyePos[1], prevEz = this.eyePos[2];
     const prevTx = this.target[0], prevTy = this.target[1], prevTz = this.target[2];
 
-    let upVec: Vec3 = [0, 1, 0];
+    let upVec: Vec3 = DEFAULT_UP;
 
     if (this.directActive) {
       this.eyePos[0] = this.directEye[0];

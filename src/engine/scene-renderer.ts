@@ -37,7 +37,10 @@ import {
   buildInstanceMat4,
   buildNormalMat4,
   evaluateKeyframedTour,
+  type SceneHdrOverlayContext,
+  type SceneMainPassOverlayContext,
   type SceneOverlayHooks,
+  type SceneShadowOverlayContext,
   type VirtualMeshAssetSpec,
   type VirtualMeshSceneDefinition,
 } from './scene-types.ts';
@@ -63,10 +66,6 @@ const SCENE_MAT_META_STRIDE = 48; // 3 x vec4 per asset group in L0-constant rAl
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
 const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
-
-function cmpVisSortEntry(a: { minD: number }, b: { minD: number }): number {
-  return a.minD - b.minD;
-}
 const MAX_GLOBAL_SHADOW_VIS_CLUSTERS = 65_536; // 2.0 MB unified global shadow visible cluster pool (4 global drawIndirects!)
 const MAX_VIS_ASSET_GROUPS = 63; // 6-bit VisBuffer groupIdPlus1 (1..63; 0 reserved for sky/background)
 const VIS_TILE_GROUP_SLOTS = 64; // 64-lane parallel tile classifier table size
@@ -139,6 +138,13 @@ interface SceneAssetGroup {
   groupMaxX: number;
   groupMaxY: number;
   groupMaxZ: number;
+  groupCenterX: number;
+  groupCenterY: number;
+  groupCenterZ: number;
+  groupHalfX: number;
+  groupHalfY: number;
+  groupHalfZ: number;
+  mainNearestDist: number;
   instanceParentRadii: Float32Array;
   instanceMaxScales: Float32Array;
   lodCutoffsWgX: Uint32Array;
@@ -708,6 +714,19 @@ export class VirtualMeshSceneRenderer {
   // Resolution-dependent screen targets
   private targets: ScreenTargets | null = null;
 
+  // Pre-unpacked frustum planes + abs normals (computed once per slice instead of 116x per frame!)
+  private fp00 = 0; private fp01 = 0; private fp02 = 0; private fp03 = 0;
+  private fp10 = 0; private fp11 = 0; private fp12 = 0; private fp13 = 0;
+  private fp20 = 0; private fp21 = 0; private fp22 = 0; private fp23 = 0;
+  private fp30 = 0; private fp31 = 0; private fp32 = 0; private fp33 = 0;
+  private fp40 = 0; private fp41 = 0; private fp42 = 0; private fp43 = 0;
+  private fp50 = 0; private fp51 = 0; private fp52 = 0; private fp53 = 0;
+  private fa00 = 0; private fa01 = 0; private fa02 = 0;
+  private fa10 = 0; private fa11 = 0; private fa12 = 0;
+  private fa20 = 0; private fa21 = 0; private fa22 = 0;
+  private fa30 = 0; private fa31 = 0; private fa32 = 0;
+  private fa40 = 0; private fa41 = 0; private fa42 = 0;
+  private fa50 = 0; private fa51 = 0; private fa52 = 0;
   // Scratch math matrices & Hi-Z temporal camera history
   private shadowPlanes = new Float32Array(24);
   private instSortDist = new Float32Array(128);
@@ -760,7 +779,173 @@ export class VirtualMeshSceneRenderer {
   private hizMotionFrames = 2;
   private freeFlyVel: Vec3 = [0, 0, 0];
   private lastCpuToGpuBytes = 0;
-  private steadyStateBytesWindow: number[] = [];
+  private readonly steadyStateBytesRing = new Float64Array(12);
+  private steadyStateBytesCount = 0;
+  private steadyStateBytesIdx = 0;
+
+  // Zero-GC per-frame scratch vectors, pass descriptors, timestamp writes & overlay context objects
+  private readonly sunDirScratch: Vec3 = [0, 1, 0];
+  private readonly shadowFocusScratch: Vec3 = [0, 0, 0];
+  private readonly shadowEyeScratch: Vec3 = [0, 100, 0];
+  private readonly defaultShadowFocusScratch: Vec3 = [0, 6, 0];
+  private readonly defaultShadowBoundsScratch: { focus: Vec3; halfExtent: number; depthRange: number } = {
+    focus: [0, 6, 0],
+    halfExtent: 80.0,
+    depthRange: 320.0,
+  };
+  private readonly renderFrameResultScratch = {
+    uploadedBytes: 0,
+    pendingFeedbackSlot: -1,
+    frameIndex: 0,
+    tsMask: 0,
+  };
+  private readonly cullPassTs: GPUComputePassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 0,
+    endOfPassWriteIndex: 1,
+  };
+  private readonly cullPassDesc: GPUComputePassDescriptor = { label: 'vgm-scene-cull-all' };
+  private readonly p2CullPassDesc: GPUComputePassDescriptor = { label: 'vgm-scene-hiz-p2-cull' };
+  private readonly gtaoPassTs: GPUComputePassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 4,
+    endOfPassWriteIndex: 5,
+  };
+  private readonly gtaoPassDesc: GPUComputePassDescriptor = { label: 'vgm-scene-gtao-hiz-classify-pass' };
+  private readonly warmupReqPassDesc: GPUComputePassDescriptor = { label: 'vgm-scene-warmup-req' };
+  private readonly shadowPassTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 6,
+    endOfPassWriteIndex: 7,
+  };
+  private readonly shadowDepthAtt: GPURenderPassDepthStencilAttachment = {
+    view: null as unknown as GPUTextureView,
+    depthClearValue: 1.0,
+    depthLoadOp: 'clear',
+    depthStoreOp: 'store',
+  };
+  private readonly shadowPassDesc: GPURenderPassDescriptor = {
+    label: 'vgm-scene-shadow-pass',
+    colorAttachments: [],
+    depthStencilAttachment: null as unknown as GPURenderPassDepthStencilAttachment,
+  };
+  private readonly visPassTsBoth: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 8,
+    endOfPassWriteIndex: 9,
+  };
+  private readonly visPassTsBegin: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 8,
+  };
+  private readonly visPassP2TsEnd: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    endOfPassWriteIndex: 9,
+  };
+  private readonly visColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    clearValue: { r: 0, g: 0, b: 0, a: 0 },
+    loadOp: 'clear',
+    storeOp: 'store',
+  };
+  private readonly visDepthAtt: GPURenderPassDepthStencilAttachment = {
+    view: null as unknown as GPUTextureView,
+    depthClearValue: 1.0,
+    depthLoadOp: 'clear',
+    depthStoreOp: 'store',
+  };
+  private readonly visPassDesc: GPURenderPassDescriptor = {
+    label: 'vgm-scene-visbuffer-pass',
+    colorAttachments: [],
+    depthStencilAttachment: null as unknown as GPURenderPassDepthStencilAttachment,
+  };
+  private readonly visP2ColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp: 'load',
+    storeOp: 'store',
+  };
+  private readonly visP2DepthAtt: GPURenderPassDepthStencilAttachment = {
+    view: null as unknown as GPUTextureView,
+    depthLoadOp: 'load',
+    depthStoreOp: 'store',
+  };
+  private readonly visPassP2Desc: GPURenderPassDescriptor = {
+    label: 'vgm-scene-visbuffer-p2-pass',
+    colorAttachments: [],
+    depthStencilAttachment: null as unknown as GPURenderPassDepthStencilAttachment,
+  };
+  private readonly mainPassTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 2,
+    endOfPassWriteIndex: 3,
+  };
+  private readonly mainColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    clearValue: { r: 0.02, g: 0.02, b: 0.03, a: 1.0 },
+    loadOp: 'clear',
+    storeOp: 'store',
+  };
+  private readonly mainDepthAtt: GPURenderPassDepthStencilAttachment = {
+    view: null as unknown as GPUTextureView,
+    depthLoadOp: 'load',
+    depthStoreOp: 'store',
+  };
+  private readonly mainPassDesc: GPURenderPassDescriptor = {
+    label: 'vgm-scene-main-hdr-pass',
+    colorAttachments: [],
+    depthStencilAttachment: null as unknown as GPURenderPassDepthStencilAttachment,
+  };
+  private readonly volPassTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 10,
+    endOfPassWriteIndex: 11,
+  };
+  private readonly volColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    loadOp: 'clear',
+    storeOp: 'store',
+  };
+  private readonly volMarchPassDesc: GPURenderPassDescriptor = {
+    label: 'vgm-scene-vol-march-pass',
+    colorAttachments: [],
+  };
+  private readonly shadowOverlayCtxScratch: SceneShadowOverlayContext = {
+    device: null as unknown as GPUDevice,
+    pass: null as unknown as GPURenderPassEncoder,
+    shadowViewProj: null as unknown as Float32Array,
+    sunDir: [0, 1, 0],
+    timeSec: 0,
+  };
+  private readonly mainOpaqueOverlayCtxScratch: SceneMainPassOverlayContext = {
+    device: null as unknown as GPUDevice,
+    pass: null as unknown as GPURenderPassEncoder,
+    shadowMapView: null as unknown as GPUTextureView,
+    shadowCmpSampler: null as unknown as GPUSampler,
+    noiseLutView: null as unknown as GPUTextureView,
+    camera: null as unknown as OrbitCamera,
+    shadowViewProj: null as unknown as Float32Array,
+    sunDir: [0, 1, 0],
+    width: 1,
+    height: 1,
+    timeSec: 0,
+  };
+  private readonly hdrOverlayCtxScratch: SceneHdrOverlayContext = {
+    device: null as unknown as GPUDevice,
+    encoder: null as unknown as GPUCommandEncoder,
+    hdrView: null as unknown as GPUTextureView,
+    depthView: null as unknown as GPUTextureView,
+    shadowMapView: null as unknown as GPUTextureView,
+    shadowCmpSampler: null as unknown as GPUSampler,
+    noiseLutView: null as unknown as GPUTextureView,
+    camera: null as unknown as OrbitCamera,
+    shadowViewProj: null as unknown as Float32Array,
+    sunDir: [0, 1, 0],
+    width: 1,
+    height: 1,
+    timeSec: 0,
+  };
+  private activeVisGroupCount = 0;
 
   constructor(device: GPUDevice, scene: VirtualMeshSceneDefinition) {
     this.device = device;
@@ -776,6 +961,21 @@ export class VirtualMeshSceneRenderer {
       Math.min(TARGET_MAX_GLOBAL_SURV_TRIS, Math.floor(maxStorageBytes / 8))
     );
     this.initPipelinesAndSharedResources();
+    this.shadowPassDesc.depthStencilAttachment = this.shadowDepthAtt;
+    this.visPassDesc.colorAttachments = [this.visColorAtt];
+    this.visPassDesc.depthStencilAttachment = this.visDepthAtt;
+    this.visPassP2Desc.colorAttachments = [this.visP2ColorAtt];
+    this.visPassP2Desc.depthStencilAttachment = this.visP2DepthAtt;
+    this.mainPassDesc.colorAttachments = [this.mainColorAtt];
+    this.mainPassDesc.depthStencilAttachment = this.mainDepthAtt;
+    this.volMarchPassDesc.colorAttachments = [this.volColorAtt];
+    this.shadowOverlayCtxScratch.device = device;
+    this.shadowOverlayCtxScratch.sunDir = this.sunDirScratch;
+    this.mainOpaqueOverlayCtxScratch.device = device;
+    this.mainOpaqueOverlayCtxScratch.sunDir = this.sunDirScratch;
+    this.hdrOverlayCtxScratch.device = device;
+    this.hdrOverlayCtxScratch.sunDir = this.sunDirScratch;
+    this.defaultShadowBoundsScratch.focus = this.defaultShadowFocusScratch;
   }
 
   private initPipelinesAndSharedResources(): void {
@@ -2041,6 +2241,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           if (sz + rPad > groupMaxZ) groupMaxZ = sz + rPad;
         }
 
+        const groupCenterX = (groupMinX + groupMaxX) * 0.5;
+        const groupCenterY = (groupMinY + groupMaxY) * 0.5;
+        const groupCenterZ = (groupMinZ + groupMaxZ) * 0.5;
+        const groupHalfX = (groupMaxX - groupMinX) * 0.5;
+        const groupHalfY = (groupMaxY - groupMinY) * 0.5;
+        const groupHalfZ = (groupMaxZ - groupMinZ) * 0.5;
+
         // Exact triangle-bucket counts + conservative parent-sphere radius + exact LOD prefix-cutoff table!
         // Because .vgm clusters are ordered coarse-to-fine (root first, LOD-0 last), distant instances and
         // shadow passes skip 60-95% of unreachable fine-LOD workgroups with 100% mathematical exactness!
@@ -2307,6 +2514,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           groupMaxX,
           groupMaxY,
           groupMaxZ,
+          groupCenterX,
+          groupCenterY,
+          groupCenterZ,
+          groupHalfX,
+          groupHalfY,
+          groupHalfZ,
+          mainNearestDist: 1e9,
           instanceParentRadii,
           instanceMaxScales,
           lodCutoffsWgX,
@@ -2387,7 +2601,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.loaded = true;
     this.frameIndex = 0;
     this.shadowDirty = true;
-    this.steadyStateBytesWindow = [];
+    this.steadyStateBytesCount = 0;
+    this.steadyStateBytesIdx = 0;
   }
 
   private buildUnifiedMaterialArrays(loadedGroups: SceneAssetGroup[]): void {
@@ -3367,12 +3582,21 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     g.instanceWorldSpheres[sOff + 2] = wcz;
     g.instanceWorldSpheres[sOff + 3] = wRad;
     const rPadDyn = wRad * 1.02;
-    if (wcx - rPadDyn < g.groupMinX) g.groupMinX = wcx - rPadDyn;
-    if (wcy - rPadDyn < g.groupMinY) g.groupMinY = wcy - rPadDyn;
-    if (wcz - rPadDyn < g.groupMinZ) g.groupMinZ = wcz - rPadDyn;
-    if (wcx + rPadDyn > g.groupMaxX) g.groupMaxX = wcx + rPadDyn;
-    if (wcy + rPadDyn > g.groupMaxY) g.groupMaxY = wcy + rPadDyn;
-    if (wcz + rPadDyn > g.groupMaxZ) g.groupMaxZ = wcz + rPadDyn;
+    let boundsChanged = false;
+    if (wcx - rPadDyn < g.groupMinX) { g.groupMinX = wcx - rPadDyn; boundsChanged = true; }
+    if (wcy - rPadDyn < g.groupMinY) { g.groupMinY = wcy - rPadDyn; boundsChanged = true; }
+    if (wcz - rPadDyn < g.groupMinZ) { g.groupMinZ = wcz - rPadDyn; boundsChanged = true; }
+    if (wcx + rPadDyn > g.groupMaxX) { g.groupMaxX = wcx + rPadDyn; boundsChanged = true; }
+    if (wcy + rPadDyn > g.groupMaxY) { g.groupMaxY = wcy + rPadDyn; boundsChanged = true; }
+    if (wcz + rPadDyn > g.groupMaxZ) { g.groupMaxZ = wcz + rPadDyn; boundsChanged = true; }
+    if (boundsChanged) {
+      g.groupCenterX = (g.groupMinX + g.groupMaxX) * 0.5;
+      g.groupCenterY = (g.groupMinY + g.groupMaxY) * 0.5;
+      g.groupCenterZ = (g.groupMinZ + g.groupMaxZ) * 0.5;
+      g.groupHalfX = (g.groupMaxX - g.groupMinX) * 0.5;
+      g.groupHalfY = (g.groupMaxY - g.groupMinY) * 0.5;
+      g.groupHalfZ = (g.groupMaxZ - g.groupMinZ) * 0.5;
+    }
     g.instanceMaxScales[instanceIndex] = maxScale;
     g.instanceParentRadii[instanceIndex] = g.localParentRad * maxScale * 1.01;
 
@@ -3459,14 +3683,32 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       visCount = nInst;
       maxWgX = fullWgX;
     } else {
+      if (
+        maxRadius > 0 &&
+        (g.groupMaxX < lx - maxRadius || g.groupMinX > lx + maxRadius ||
+         g.groupMaxZ < lz - maxRadius || g.groupMinZ > lz + maxRadius ||
+         g.groupMaxY < ly - maxRadius || g.groupMinY > ly + maxRadius)
+      ) {
+        cu32[8] = 0;
+        cu32[9] = 1;
+        g.lookaheadUseCompact = true;
+        outVisCounts[gi] = 0;
+        outMaxWgX[gi] = 0;
+        return false;
+      }
       for (let i = 0; i < nInst; i++) {
         const o = i * 4;
         const dx = sp[o] - lx;
         const dy = sp[o + 1] - ly;
         const dz = sp[o + 2] - lz;
-        const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
-        const surfD = dCenter - sp[o + 3];
-        if (maxRadius > 0 && surfD > maxRadius) continue;
+        const rad = sp[o + 3];
+        const distSq = dx * dx + dy * dy + dz * dz;
+        if (maxRadius > 0) {
+          const lim = maxRadius + rad;
+          if (distSq > lim * lim) continue;
+        }
+        const dCenter = Math.sqrt(distSq);
+        const surfD = dCenter - rad;
         const dist = dCenter - pRads[i];
         const minDist = dist > 0.08 ? dist : 0.08;
         const errFactor = (mScales[i] * invThresh) / minDist;
@@ -3479,7 +3721,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (w === 0) continue;
         if (visCount < 128) {
-          // Maintain nearest-first sorted top-128 list with zero allocations!
           let pos = visCount;
           while (pos > 0 && dists[pos - 1] > surfD) {
             dists[pos] = dists[pos - 1];
@@ -3745,11 +3986,95 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.setDirectCamera(camera, this.preFreezeEye, this.preFreezeTarget, this.preFreezeFov);
   }
 
-  private fillInstUniforms(
+  private prepareFrustumCache(p: Float32Array): void {
+    const p00 = p[0],  p01 = p[1],  p02 = p[2],  p03 = p[3];
+    const p10 = p[4],  p11 = p[5],  p12 = p[6],  p13 = p[7];
+    const p20 = p[8],  p21 = p[9],  p22 = p[10], p23 = p[11];
+    const p30 = p[12], p31 = p[13], p32 = p[14], p33 = p[15];
+    const p40 = p[16], p41 = p[17], p42 = p[18], p43 = p[19];
+    const p50 = p[20], p51 = p[21], p52 = p[22], p53 = p[23];
+    this.fp00 = p00; this.fp01 = p01; this.fp02 = p02; this.fp03 = p03;
+    this.fp10 = p10; this.fp11 = p11; this.fp12 = p12; this.fp13 = p13;
+    this.fp20 = p20; this.fp21 = p21; this.fp22 = p22; this.fp23 = p23;
+    this.fp30 = p30; this.fp31 = p31; this.fp32 = p32; this.fp33 = p33;
+    this.fp40 = p40; this.fp41 = p41; this.fp42 = p42; this.fp43 = p43;
+    this.fp50 = p50; this.fp51 = p51; this.fp52 = p52; this.fp53 = p53;
+    this.fa00 = p00 < 0 ? -p00 : p00; this.fa01 = p01 < 0 ? -p01 : p01; this.fa02 = p02 < 0 ? -p02 : p02;
+    this.fa10 = p10 < 0 ? -p10 : p10; this.fa11 = p11 < 0 ? -p11 : p11; this.fa12 = p12 < 0 ? -p12 : p12;
+    this.fa20 = p20 < 0 ? -p20 : p20; this.fa21 = p21 < 0 ? -p21 : p21; this.fa22 = p22 < 0 ? -p22 : p22;
+    this.fa30 = p30 < 0 ? -p30 : p30; this.fa31 = p31 < 0 ? -p31 : p31; this.fa32 = p32 < 0 ? -p32 : p32;
+    this.fa40 = p40 < 0 ? -p40 : p40; this.fa41 = p41 < 0 ? -p41 : p41; this.fa42 = p42 < 0 ? -p42 : p42;
+    this.fa50 = p50 < 0 ? -p50 : p50; this.fa51 = p51 < 0 ? -p51 : p51; this.fa52 = p52 < 0 ? -p52 : p52;
+  }
+
+  private fillInstBypassCutoffs(
     g: SceneAssetGroup,
-    gi: number,
-    outVisCounts: Uint32Array,
-    outMaxWgX: Uint32Array,
+    isShadow: boolean,
+    visCount: number,
+    visU16: Uint16Array,
+    visWgU16: Uint16Array,
+    dists: Float32Array,
+    sameRenderEye: boolean,
+    ceX: number,
+    ceY: number,
+    ceZ: number,
+    invThresh: number,
+    effectiveFullWgX: number,
+    maxBypassedLod: number
+  ): number {
+    const forceMinWgX = g.maxWgForLod[g.pool.dag.getMinForceRefineLod()];
+    const cutWg = g.lodCutoffsWgX;
+    const cutErr = g.lodCutoffsMaxErr;
+    const cutMinLod = g.lodCutoffsMinLodBefore;
+    const maxErrBelowBypass = maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
+    const bypassCapWgX =
+      maxBypassedLod + 1 < 32 ? Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1]) : effectiveFullWgX;
+    const nCuts = cutWg.length;
+    const sp = g.instanceWorldSpheres;
+    const pRads = g.instanceParentRadii;
+    const mScales = g.instanceMaxScales;
+    let maxWgX = 0;
+    for (let s = 0; s < visCount; s++) {
+      const i = visU16[s];
+      let errFactor: number;
+      if (isShadow) {
+        errFactor = mScales[i] * invThresh;
+      } else {
+        const o = i * 4;
+        const dx = sp[o] - ceX;
+        const dy = sp[o + 1] - ceY;
+        const dz = sp[o + 2] - ceZ;
+        const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (sameRenderEye) dists[s] = dCenter - sp[o + 3];
+        const dist = dCenter - pRads[i];
+        const minDist = dist > 0.08 ? dist : 0.08;
+        errFactor = (mScales[i] * invThresh) / minDist;
+      }
+      const bypassUnreachable = maxErrBelowBypass * errFactor <= 0.995;
+      let packed = -1;
+      for (let k = 0; k < nCuts; k++) {
+        if (cutErr[k] * errFactor <= 0.995) {
+          if (bypassUnreachable || cutMinLod[k] > maxBypassedLod) {
+            packed = cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
+          } else {
+            const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
+            packed = w | 0x8000;
+          }
+          break;
+        }
+      }
+      if (packed < 0) {
+        packed = bypassUnreachable ? bypassCapWgX : effectiveFullWgX | 0x8000;
+      }
+      visWgU16[s] = packed;
+      const w = packed & 0x7fff;
+      if (w > maxWgX) maxWgX = w;
+    }
+    return maxWgX;
+  }
+
+  private writeLegacyInstUniforms(
+    g: SceneAssetGroup,
     isShadow: boolean,
     viewProj: Mat4,
     frustumPlanes: Float32Array,
@@ -3759,21 +4084,72 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     errorThreshPx: number,
     frameIndex: number,
     visMode: number,
-    flags: number,
     nearPlane: number,
     targets: ScreenTargets,
     useHiZ: boolean,
-    writeLegacy: boolean,
-    hizViewMat: Mat4 = this.prevViewMat,
-    hizProjMat: Mat4 = this.prevProjMat,
-    curViewMat: Mat4 = hizViewMat,
-    curProjMat: Mat4 = hizProjMat
-  ): boolean {
+    hizViewMat: Mat4,
+    hizProjMat: Mat4,
+    curViewMat: Mat4,
+    curProjMat: Mat4,
+    visCount: number,
+    useCompact: number,
+    effectiveFullWgX: number
+  ): void {
+    const cu32 = isShadow ? g.compactShadU32 : g.compactMainU32;
+    const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
+    const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+    f.set(viewProj, 0);
+    f.set(frustumPlanes, 16);
+    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
+    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+
+    u32[56] = frameIndex;
+    u32[57] = visMode;
+    u32[58] = cu32[10];
+    u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
+    if (isShadow) {
+      u32[63] = cu32[3];
+    }
+    f[70] = nearPlane;
+
+    if (!isShadow) {
+      if (useHiZ || (cu32[10] & 32) !== 0) {
+        f.set(hizViewMat, 72);
+        f.set(hizProjMat, 88);
+        f.set(curViewMat, 240);
+        f.set(curProjMat, 256);
+      }
+      u32[104] = targets.hizW0;
+      u32[105] = targets.hizH0;
+      u32[106] = Math.max(0, targets.hizMipCount - 1);
+      u32[107] = useHiZ ? 1 : 0;
+    }
+    if (useCompact === 1) {
+      const visU16 = isShadow ? g.compactShadVisInstU16 : g.compactMainVisInstU16;
+      const legVisU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
+      for (let s = 0; s < visCount; s++) legVisU16[s] = visU16[s];
+    }
+    u32[108] = visCount;
+    u32[109] = useCompact;
+    u32[110] = effectiveFullWgX;
+  }
+
+  private fillInstUniforms(
+    g: SceneAssetGroup,
+    gi: number,
+    outVisCounts: Uint32Array,
+    outMaxWgX: Uint32Array,
+    isShadow: boolean,
+    renderEye: Vec3,
+    cullEye: Vec3,
+    invThresh: number,
+    flags: number
+  ): number {
     const cu32 = isShadow ? g.compactShadU32 : g.compactMainU32;
     const visU16 = isShadow ? g.compactShadVisInstU16 : g.compactMainVisInstU16;
     const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
 
-    // 1. Run CPU frustum visibility FIRST (zero matrix copies or uniform writes for off-screen groups!).
+    // 1. Run CPU frustum visibility FIRST (uses pre-unpacked frustum planes & branchless AABB reject!)
     const doFrust = (flags & 1) !== 0;
     const fullWgX = g.totalClusterWgX;
     const nInst = g.instanceCount;
@@ -3791,33 +4167,33 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       for (let i = 0; i < visCount; i++) visU16[i] = i;
     } else {
       useCompact = 1;
-      const p00 = frustumPlanes[0],  p01 = frustumPlanes[1],  p02 = frustumPlanes[2],  p03 = frustumPlanes[3];
-      const p10 = frustumPlanes[4],  p11 = frustumPlanes[5],  p12 = frustumPlanes[6],  p13 = frustumPlanes[7];
-      const p20 = frustumPlanes[8],  p21 = frustumPlanes[9],  p22 = frustumPlanes[10], p23 = frustumPlanes[11];
-      const p30 = frustumPlanes[12], p31 = frustumPlanes[13], p32 = frustumPlanes[14], p33 = frustumPlanes[15];
-      const p40 = frustumPlanes[16], p41 = frustumPlanes[17], p42 = frustumPlanes[18], p43 = frustumPlanes[19];
-      const p50 = frustumPlanes[20], p51 = frustumPlanes[21], p52 = frustumPlanes[22], p53 = frustumPlanes[23];
+      const p40 = this.fp40, p41 = this.fp41, p42 = this.fp42, p43 = this.fp43;
+      const p00 = this.fp00, p01 = this.fp01, p02 = this.fp02, p03 = this.fp03;
+      const p10 = this.fp10, p11 = this.fp11, p12 = this.fp12, p13 = this.fp13;
+      const p50 = this.fp50, p51 = this.fp51, p52 = this.fp52, p53 = this.fp53;
+      const p20 = this.fp20, p21 = this.fp21, p22 = this.fp22, p23 = this.fp23;
+      const p30 = this.fp30, p31 = this.fp31, p32 = this.fp32, p33 = this.fp33;
 
-      // Group-level conservative AABB reject for multi-instance asset groups (skips entire off-screen groups in 1 test!)
+      // Branchless group-level conservative AABB reject for multi-instance groups (0 ternaries!)
       let groupVisible = true;
       if (nInst > 3) {
-        const minX = g.groupMinX, minY = g.groupMinY, minZ = g.groupMinZ;
-        const maxX = g.groupMaxX, maxY = g.groupMaxY, maxZ = g.groupMaxZ;
+        const cx = g.groupCenterX, cy = g.groupCenterY, cz = g.groupCenterZ;
+        const hx = g.groupHalfX, hy = g.groupHalfY, hz = g.groupHalfZ;
         if (
-          p40 * (p40 >= 0 ? maxX : minX) + p41 * (p41 >= 0 ? maxY : minY) + p42 * (p42 >= 0 ? maxZ : minZ) + p43 < 0 ||
-          p00 * (p00 >= 0 ? maxX : minX) + p01 * (p01 >= 0 ? maxY : minY) + p02 * (p02 >= 0 ? maxZ : minZ) + p03 < 0 ||
-          p10 * (p10 >= 0 ? maxX : minX) + p11 * (p11 >= 0 ? maxY : minY) + p12 * (p12 >= 0 ? maxZ : minZ) + p13 < 0 ||
-          p50 * (p50 >= 0 ? maxX : minX) + p51 * (p51 >= 0 ? maxY : minY) + p52 * (p52 >= 0 ? maxZ : minZ) + p53 < 0 ||
-          p20 * (p20 >= 0 ? maxX : minX) + p21 * (p21 >= 0 ? maxY : minY) + p22 * (p22 >= 0 ? maxZ : minZ) + p23 < 0 ||
-          p30 * (p30 >= 0 ? maxX : minX) + p31 * (p31 >= 0 ? maxY : minY) + p32 * (p32 >= 0 ? maxZ : minZ) + p33 < 0
+          p40 * cx + p41 * cy + p42 * cz + p43 + this.fa40 * hx + this.fa41 * hy + this.fa42 * hz < 0 ||
+          p00 * cx + p01 * cy + p02 * cz + p03 + this.fa00 * hx + this.fa01 * hy + this.fa02 * hz < 0 ||
+          p10 * cx + p11 * cy + p12 * cz + p13 + this.fa10 * hx + this.fa11 * hy + this.fa12 * hz < 0 ||
+          p50 * cx + p51 * cy + p52 * cz + p53 + this.fa50 * hx + this.fa51 * hy + this.fa52 * hz < 0 ||
+          p20 * cx + p21 * cy + p22 * cz + p23 + this.fa20 * hx + this.fa21 * hy + this.fa22 * hz < 0 ||
+          p30 * cx + p31 * cy + p32 * cz + p33 + this.fa30 * hx + this.fa31 * hy + this.fa32 * hz < 0
         ) {
           groupVisible = false;
         }
       }
       if (groupVisible) {
-        // Test NEAR (p4) first -> rejects ~50% behind-camera instances on the very first dot product!
+        // Sequential contiguous Float32Array sphere test (NEAR plane first rejects ~50% behind-camera in 1 dot!)
         for (let i = 0; i < nInst; i++) {
-          const o = i * 4;
+          const o = i << 2;
           const cx = sp[o], cy = sp[o + 1], cz = sp[o + 2], rPad = -sp[o + 3] * 1.02;
           if (
             p40 * cx + p41 * cy + p42 * cz + p43 >= rPad &&
@@ -3828,7 +4204,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             p30 * cx + p31 * cy + p32 * cz + p33 >= rPad
           ) {
             if (visCount >= 128) {
-              // More than 128 instances of this single asset visible simultaneously: fall back cleanly to full dispatch
               useCompact = 0;
               visCount = nInst;
               break;
@@ -3838,28 +4213,19 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       if (visCount === 0) {
-        // Completely outside frustum: reset_scene_all only inspects visInstMeta.x == 0u!
         cu32[8] = 0;
         cu32[9] = 1;
-        if (writeLegacy) {
-          const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
-          u32[108] = 0;
-          u32[109] = 1;
-        }
         if (!isShadow) g.mainUseCompact = true;
         else g.shadowUseCompact = true;
         outVisCounts[gi] = 0;
         outMaxWgX[gi] = 0;
-        return false;
+        return 0;
       }
     }
 
-    // 2. Visible group: compute exact conservative per-instance LOD prefix cutoffs (zero closure/GC!).
+    // 2. Visible group: compute exact conservative per-instance LOD prefix cutoffs
     const hasBypass = g.pool.hasBypassGroups();
     const maxBypassedLod = hasBypass ? g.pool.dag.getMaxBypassedLod() : -1;
-    // Watertight non-bypassed shadow LOD cap: stop directional shadow refinement at `maxBypassedLod + 1`
-    // (always <= lowestRootLod, 100% physically resident/non-bypassed, ~2k-15k tris/asset — sharper than
-    // a dedicated shadow proxy!) so ghost-bypass never forces 24 shadow instances down to LOD 0!
     const shadowStopLod =
       isShadow && hasBypass && maxBypassedLod >= 0 && maxBypassedLod < g.meta.header.maxLodLevel && maxBypassedLod + 1 < 32
         ? maxBypassedLod + 1
@@ -3869,103 +4235,88 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let maxWgX = effectiveFullWgX;
     if (useCompact === 1) {
-      const forceMinWgX = activeHasBypass ? g.maxWgForLod[g.pool.dag.getMinForceRefineLod()] : 0;
-      const cutWg = g.lodCutoffsWgX;
-      const cutErr = g.lodCutoffsMaxErr;
-      const cutMinLod = g.lodCutoffsMinLodBefore;
-      const maxErrBelowBypass =
-        activeHasBypass && maxBypassedLod + 1 < 32 ? g.maxParentErrBelowLod[maxBypassedLod + 1] : 1e30;
-      const bypassCapWgX =
-        activeHasBypass && maxBypassedLod + 1 < 32
-          ? Math.min(effectiveFullWgX, g.maxWgForLod[maxBypassedLod + 1])
-          : effectiveFullWgX;
-      const nCuts = cutWg.length;
-      const pRads = g.instanceParentRadii;
-      const mScales = g.instanceMaxScales;
       const ceX = cullEye[0], ceY = cullEye[1], ceZ = cullEye[2];
-      const invThresh = projScale / Math.max(errorThreshPx, 1e-4);
-
-      const sameRenderEye =
-        !isShadow &&
-        renderEye[0] === ceX &&
-        renderEye[1] === ceY &&
-        renderEye[2] === ceZ;
+      const sameRenderEye = !isShadow && renderEye[0] === ceX && renderEye[1] === ceY && renderEye[2] === ceZ;
       const dists = this.instSortDist;
 
-      maxWgX = 0;
-      for (let s = 0; s < visCount; s++) {
-        const i = visU16[s];
-        let errFactor: number;
-        if (isShadow) {
-          // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale
-          errFactor = mScales[i] * invThresh;
-        } else {
-          const o = i * 4;
-          const dx = sp[o] - ceX;
-          const dy = sp[o + 1] - ceY;
-          const dz = sp[o + 2] - ceZ;
-          const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
-          if (sameRenderEye) dists[s] = dCenter - sp[o + 3];
-          const dist = dCenter - pRads[i];
-          const minDist = dist > 0.08 ? dist : 0.08;
-          errFactor = (mScales[i] * invThresh) / minDist;
-        }
-        const bypassUnreachable = !activeHasBypass || maxErrBelowBypass * errFactor <= 0.995;
-        let packed = -1;
-        for (let k = 0; k < nCuts; k++) {
-          if (cutErr[k] * errFactor <= 0.995) {
-            if (bypassUnreachable || cutMinLod[k] > maxBypassedLod) {
-              packed = cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
-            } else {
-              const w = cutWg[k] > forceMinWgX ? cutWg[k] : forceMinWgX;
-              packed = w | 0x8000;
+      if (!activeHasBypass) {
+        const cutWg = g.lodCutoffsWgX;
+        const cutErr = g.lodCutoffsMaxErr;
+        const nCuts = cutWg.length;
+        const pRads = g.instanceParentRadii;
+        const mScales = g.instanceMaxScales;
+        maxWgX = 0;
+        for (let s = 0; s < visCount; s++) {
+          const i = visU16[s];
+          let errFactor: number;
+          if (isShadow) {
+            errFactor = mScales[i] * invThresh;
+          } else {
+            const o = i << 2;
+            const dx = sp[o] - ceX;
+            const dy = sp[o + 1] - ceY;
+            const dz = sp[o + 2] - ceZ;
+            const dCenter = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (sameRenderEye) dists[s] = dCenter - sp[o + 3];
+            const dist = dCenter - pRads[i];
+            const minDist = dist > 0.08 ? dist : 0.08;
+            errFactor = (mScales[i] * invThresh) / minDist;
+          }
+          let w = effectiveFullWgX;
+          for (let k = 0; k < nCuts; k++) {
+            if (cutErr[k] * errFactor <= 0.995) {
+              w = cutWg[k] < effectiveFullWgX ? cutWg[k] : effectiveFullWgX;
+              break;
             }
-            break;
           }
+          visWgU16[s] = w;
+          if (w > maxWgX) maxWgX = w;
         }
-        if (packed < 0) {
-          packed = bypassUnreachable
-            ? bypassCapWgX
-            : activeHasBypass
-              ? effectiveFullWgX | 0x8000
-              : effectiveFullWgX;
-        }
-        visWgU16[s] = packed;
-        const w = packed & 0x7fff;
-        if (w > maxWgX) maxWgX = w;
+      } else {
+        maxWgX = this.fillInstBypassCutoffs(
+          g, isShadow, visCount, visU16, visWgU16, dists, sameRenderEye,
+          ceX, ceY, ceZ, invThresh, effectiveFullWgX, maxBypassedLod
+        );
       }
 
-      // Front-to-back per-instance insertion sort within every multi-instance asset group (< 0.0005ms, 0 GC!):
-      // near instances append to visibleList first -> maximizes GPU Early-Z rejection inside visPass!
-      if (!isShadow && visCount > 1) {
-        if (!sameRenderEye) {
-          const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
-          for (let k = 0; k < visCount; k++) {
-            const o = visU16[k] * 4;
-            const dx = sp[o] - reX;
-            const dy = sp[o + 1] - reY;
-            const dz = sp[o + 2] - reZ;
-            dists[k] = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+      // Front-to-back per-instance insertion sort within multi-instance groups for GPU Early-Z
+      if (!isShadow) {
+        if (visCount > 1) {
+          if (!sameRenderEye) {
+            const reX = renderEye[0], reY = renderEye[1], reZ = renderEye[2];
+            for (let k = 0; k < visCount; k++) {
+              const o = visU16[k] << 2;
+              const dx = sp[o] - reX, dy = sp[o + 1] - reY, dz = sp[o + 2] - reZ;
+              dists[k] = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+            }
           }
-        }
-        for (let k = 1; k < visCount; k++) {
-          const dKey = dists[k];
-          const iKey = visU16[k];
-          const wKey = visWgU16[k];
-          let j = k - 1;
-          while (j >= 0 && dists[j] > dKey) {
-            dists[j + 1] = dists[j];
-            visU16[j + 1] = visU16[j];
-            visWgU16[j + 1] = visWgU16[j];
-            j--;
+          for (let k = 1; k < visCount; k++) {
+            const dKey = dists[k];
+            const iKey = visU16[k];
+            const wKey = visWgU16[k];
+            let j = k - 1;
+            while (j >= 0 && dists[j] > dKey) {
+              dists[j + 1] = dists[j];
+              visU16[j + 1] = visU16[j];
+              visWgU16[j + 1] = visWgU16[j];
+              j--;
+            }
+            dists[j + 1] = dKey;
+            visU16[j + 1] = iKey;
+            visWgU16[j + 1] = wKey;
           }
-          dists[j + 1] = dKey;
-          visU16[j + 1] = iKey;
-          visWgU16[j + 1] = wKey;
+          g.mainNearestDist = dists[0];
+        } else if (visCount === 1) {
+          if (sameRenderEye) {
+            g.mainNearestDist = dists[0];
+          } else {
+            const o = visU16[0] << 2;
+            const dx = sp[o] - renderEye[0], dy = sp[o + 1] - renderEye[1], dz = sp[o + 2] - renderEye[2];
+            g.mainNearestDist = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+          }
         }
       }
 
-      // Pack 128-bit per-slot bypassMask ONLY when activeHasBypass (16B vs 256B visInstMaxWgX!)
       if (activeHasBypass) {
         let bm0 = 0, bm1 = 0, bm2 = 0, bm3 = 0;
         for (let s = 0; s < visCount; s++) {
@@ -3983,7 +4334,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
     }
 
-    // 3. Write compact per-group dynamic header (ZERO camera/frustum/Hi-Z matrix copies per group!)
     if (isShadow) {
       cu32[3] = (cu32[3] & 0xffff) | ((shadowStopLod & 31) << 16);
       g.shadowUseCompact = useCompact === 1;
@@ -3995,47 +4345,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     cu32[10] = flags | (activeHasBypass ? 256 : 0);
     outVisCounts[gi] = visCount;
     outMaxWgX[gi] = maxWgX;
-
-    // 4. Populate legacy 1280B per-group uniform slot ONLY for X-Ray debug modes, Hi-Z warmup, or >128-inst fallback!
-    const needLeg = writeLegacy || useCompact === 0;
-    if (needLeg) {
-      const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
-      const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
-      f.set(viewProj, 0);
-      f.set(frustumPlanes, 16);
-      f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
-      f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
-
-      u32[56] = frameIndex;
-      u32[57] = visMode;
-      u32[58] = flags | (activeHasBypass ? 256 : 0);
-      u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
-      if (isShadow) {
-        u32[63] = (u32[63] & 0xffff) | ((shadowStopLod & 31) << 16);
-      }
-      f[70] = nearPlane;
-
-      if (!isShadow) {
-        if (useHiZ || (flags & 32) !== 0) {
-          f.set(hizViewMat, 72);
-          f.set(hizProjMat, 88);
-          f.set(curViewMat, 240);
-          f.set(curProjMat, 256);
-        }
-        u32[104] = targets.hizW0;
-        u32[105] = targets.hizH0;
-        u32[106] = Math.max(0, targets.hizMipCount - 1);
-        u32[107] = useHiZ ? 1 : 0;
-      }
-      if (useCompact === 1) {
-        const legVisU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
-        legVisU16.set(visU16.subarray(0, visCount), 0);
-      }
-      u32[108] = visCount;
-      u32[109] = useCompact;
-      u32[110] = effectiveFullWgX;
-    }
-    return needLeg;
+    return effectiveFullWgX;
   }
 
   renderFrame(
@@ -4058,7 +4368,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     tsMask: number;
   } {
     if (!this.loaded || this.groups.length === 0) {
-      return { uploadedBytes: 0, pendingFeedbackSlot: -1, frameIndex: this.frameIndex, tsMask: 0 };
+      const r = this.renderFrameResultScratch;
+      r.uploadedBytes = 0;
+      r.pendingFeedbackSlot = -1;
+      r.frameIndex = this.frameIndex;
+      r.tsMask = 0;
+      return r;
     }
 
     if (this.tourActive && !settings.freezeLodCamera && !snapCamera) {
@@ -4081,7 +4396,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     const rawSun = this.scene.sunDir;
     const sunLen = Math.sqrt(rawSun[0] * rawSun[0] + rawSun[1] * rawSun[1] + rawSun[2] * rawSun[2]) || 1.0;
-    const sunDir: Vec3 = [rawSun[0] / sunLen, rawSun[1] / sunLen, rawSun[2] / sunLen];
+    const sunDir = this.sunDirScratch;
+    sunDir[0] = rawSun[0] / sunLen;
+    sunDir[1] = rawSun[1] / sunLen;
+    sunDir[2] = rawSun[2] / sunLen;
     const useFrozen = settings.freezeLodCamera;
     const cullEye = useFrozen ? this.frozenCullEye : camera.eyePos;
     const cullPlanes = useFrozen ? this.frozenFrustumPlanes : camera.frustumPlanes;
@@ -4151,29 +4469,27 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       uploadedBytes += this.sharedArena.flushAllDirtyTables(true);
     }
 
-    // Directional shadow frustum bounds (delegated to optional scene callback, snapped to world-texel grid!)
-    const shadowBounds = this.scene.computeShadowBounds
-      ? this.scene.computeShadowBounds(camera.eyePos, camera.target)
-      : {
-          focus: [
-            camera.target[0] * 0.55 + camera.eyePos[0] * 0.45,
-            6.0,
-            camera.target[2] * 0.55 + camera.eyePos[2] * 0.45,
-          ] as Vec3,
-          halfExtent: 80.0,
-          depthRange: 320.0,
-        };
+    // Directional shadow frustum bounds (delegated to optional scene callback, snapped to world-texel grid, zero-GC!)
+    let shadowBounds: { focus: Vec3; halfExtent: number; depthRange: number };
+    if (this.scene.computeShadowBounds) {
+      shadowBounds = this.scene.computeShadowBounds(camera.eyePos, camera.target);
+    } else {
+      const df = this.defaultShadowFocusScratch;
+      df[0] = camera.target[0] * 0.55 + camera.eyePos[0] * 0.45;
+      df[1] = 6.0;
+      df[2] = camera.target[2] * 0.55 + camera.eyePos[2] * 0.45;
+      shadowBounds = this.defaultShadowBoundsScratch;
+    }
     let shadowHalfExt = shadowBounds.halfExtent;
     const shadowDepthRange = shadowBounds.depthRange;
-    let shadowFocus: Vec3 = [shadowBounds.focus[0], shadowBounds.focus[1], shadowBounds.focus[2]];
+    const shadowFocus = this.shadowFocusScratch;
     // Snap shadow focus & half-extent to coarse world-space increments so shadow edges stay razor-locked!
     const snapStep = Math.max(0.5, (2.0 * shadowHalfExt) / 256.0);
-    shadowFocus = [
-      Math.round(shadowFocus[0] / snapStep) * snapStep,
-      Math.round(shadowFocus[1] / snapStep) * snapStep,
-      Math.round(shadowFocus[2] / snapStep) * snapStep,
-    ];
-    shadowHalfExt = Math.round(shadowHalfExt / 4.0) * 4.0;
+    const invSnapStep = 1.0 / snapStep;
+    shadowFocus[0] = Math.round(shadowBounds.focus[0] * invSnapStep) * snapStep;
+    shadowFocus[1] = Math.round(shadowBounds.focus[1] * invSnapStep) * snapStep;
+    shadowFocus[2] = Math.round(shadowBounds.focus[2] * invSnapStep) * snapStep;
+    shadowHalfExt = Math.round(shadowHalfExt * 0.25) * 4.0;
 
     const smdx = shadowFocus[0] - this.lastShadowFocus[0];
     const smdy = shadowFocus[1] - this.lastShadowFocus[1];
@@ -4203,25 +4519,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ((shadowMovedDist >= moveThresh || Math.abs(shadowHalfExt - this.lastShadowHalfExt) >= 4.0) &&
         shadowFrameAge >= (moved ? minMovingGap : 1));
 
-    let activeShadowVP: Float32Array = this.lastShadowVP;
-    let shadowEye: Vec3 = [0, 100, 0];
+    const activeShadowVP: Float32Array = this.lastShadowVP;
+    const shadowEye = this.shadowEyeScratch;
     let shadowProjScale = 1000;
     if (shouldUpdateShadow) {
-      const freshShadowVP = computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange);
-      this.lastShadowVP.set(freshShadowVP);
-      this.lastShadowFocus = shadowFocus;
+      computeSunShadowViewProj(shadowFocus, sunDir, shadowHalfExt, shadowDepthRange, this.lastShadowVP);
+      this.lastShadowFocus[0] = shadowFocus[0];
+      this.lastShadowFocus[1] = shadowFocus[1];
+      this.lastShadowFocus[2] = shadowFocus[2];
       this.lastShadowHalfExt = shadowHalfExt;
       this.lastShadowFrame = this.frameIndex;
       this.shadowDirty = false;
       this.movingInstanceShadowDirty = false;
       this.shadowPendingInstallRefresh = false;
-      activeShadowVP = this.lastShadowVP;
       extractFrustumPlanesWebGPU(this.shadowPlanes, activeShadowVP);
-      shadowEye = [
-        shadowFocus[0] + sunDir[0] * (shadowDepthRange * 0.5),
-        shadowFocus[1] + sunDir[1] * (shadowDepthRange * 0.5),
-        shadowFocus[2] + sunDir[2] * (shadowDepthRange * 0.5),
-      ];
+      const halfDepth = shadowDepthRange * 0.5;
+      shadowEye[0] = shadowFocus[0] + sunDir[0] * halfDepth;
+      shadowEye[1] = shadowFocus[1] + sunDir[1] * halfDepth;
+      shadowEye[2] = shadowFocus[2] + sunDir[2] * halfDepth;
       shadowProjScale = SHADOW_MAP_SIZE / (2.0 * shadowHalfExt); // exact orthographic shadow texels/meter!
     }
 
@@ -4483,63 +4798,71 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         cf[123] = 0;
       }
 
+      // Separate main / shadow / lookahead loops with pre-unpacked frustum planes (0 per-group plane loads!)
+      const hizView = useHiZ ? this.prevViewMat : camera.viewMatrix;
+      const hizProj = useHiZ ? this.prevProjMat : camera.projMatrix;
+      const mainInvThresh = projScale / Math.max(settings.errorThresholdPx, 1e-4);
+      if ((cullFlags & 1) !== 0) this.prepareFrustumCache(cullPlanes);
       for (let gi = 0; gi < numGroups; gi++) {
         const g = this.groups[gi];
-        if (
-          this.fillInstUniforms(
-            g,
-            gi,
-            mainVisCounts,
-            mainMaxWgX,
-            false,
-            camera.viewProjMatrix,
-            cullPlanes,
-            camera.eyePos,
-            cullEye,
-            projScale,
-            settings.errorThresholdPx,
-            this.frameIndex,
-            settings.visMode,
-            cullFlags,
-            camera.near,
-            targets,
-            useHiZ,
-            needLegacyMainInit,
-            useHiZ ? this.prevViewMat : camera.viewMatrix,
-            useHiZ ? this.prevProjMat : camera.projMatrix,
-            camera.viewMatrix,
-            camera.projMatrix
-          )
-        ) {
-          needLegacyMainUpload = true;
-        }
-        if (shouldUpdateShadow) {
-          if (
-            this.fillInstUniforms(
-              g,
-              gi,
-              shadVisCounts,
-              shadMaxWgX,
-              true,
-              activeShadowVP,
-              this.shadowPlanes,
-              shadowEye,
-              shadowEye,
-              shadowProjScale,
-              5.0,
-              this.frameIndex,
-              0,
-              1,
-              camera.near,
-              targets,
-              false,
-              false
-            )
-          ) {
-            needLegacyShadUpload = true;
+        const effFullWgX = this.fillInstUniforms(
+          g,
+          gi,
+          mainVisCounts,
+          mainMaxWgX,
+          false,
+          camera.eyePos,
+          cullEye,
+          mainInvThresh,
+          cullFlags
+        );
+        if (needLegacyMainInit || !g.mainUseCompact) {
+          if (mainVisCounts[gi] === 0) {
+            if (needLegacyMainInit) {
+              g.mainUniformU32[108] = 0;
+              g.mainUniformU32[109] = 1;
+            }
+          } else {
+            needLegacyMainUpload = true;
+            this.writeLegacyInstUniforms(
+              g, false, camera.viewProjMatrix, cullPlanes, camera.eyePos, cullEye,
+              projScale, settings.errorThresholdPx, this.frameIndex, settings.visMode,
+              camera.near, targets, useHiZ, hizView, hizProj, camera.viewMatrix, camera.projMatrix,
+              mainVisCounts[gi], g.mainUseCompact ? 1 : 0, effFullWgX
+            );
           }
         }
-        if (runLookahead) {
+      }
+      if (shouldUpdateShadow) {
+        const shadInvThresh = shadowProjScale / 5.0;
+        this.prepareFrustumCache(this.shadowPlanes);
+        for (let gi = 0; gi < numGroups; gi++) {
+          const g = this.groups[gi];
+          const effFullWgX = this.fillInstUniforms(
+            g,
+            gi,
+            shadVisCounts,
+            shadMaxWgX,
+            true,
+            shadowEye,
+            shadowEye,
+            shadInvThresh,
+            1
+          );
+          if (!g.shadowUseCompact && shadVisCounts[gi] > 0) {
+            needLegacyShadUpload = true;
+            this.writeLegacyInstUniforms(
+              g, true, activeShadowVP, this.shadowPlanes, shadowEye, shadowEye,
+              shadowProjScale, 5.0, this.frameIndex, 0,
+              camera.near, targets, false, hizView, hizProj, hizView, hizProj,
+              shadVisCounts[gi], 0, effFullWgX
+            );
+          }
+        }
+      }
+      if (runLookahead) {
+        for (let gi = 0; gi < numGroups; gi++) {
+          const g = this.groups[gi];
           if (
             this.fillLookaheadUniforms(
               g,
@@ -4574,13 +4897,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             break;
           }
           const visWg = g.shadowVisWgU16;
-          let groupWgs = 0;
-          for (let s = 0; s < svc; s++) {
-            groupWgs += visWg[s] & 0x7fff;
-          }
-          if (totalShadWgs + groupWgs > MAX_SHAD_CULL_WGS) {
-            allCompactFit = false;
-            break;
+          if (totalShadWgs + svc * swg > MAX_SHAD_CULL_WGS) {
+            let groupWgs = 0;
+            for (let s = 0; s < svc; s++) groupWgs += visWg[s] & 0x7fff;
+            if (totalShadWgs + groupWgs > MAX_SHAD_CULL_WGS) {
+              allCompactFit = false;
+              break;
+            }
           }
           const grpBits = (gi & 63) << 26;
           for (let s = 0; s < svc; s++) {
@@ -4680,41 +5003,49 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         );
       }
 
-      // CPU front-to-back Early-Z sort over ONLY the visible instances per asset (< 0.002ms):
-      // skips cull_scene dispatches + VisBuffer & resolve drawIndirects for completely off-screen assets!
+      // CPU front-to-back Early-Z sort over ONLY in-frustum groups (inline insertion sort, 0 sqrt on compact groups!):
       const eyeX = camera.eyePos[0];
       const eyeY = camera.eyePos[1];
       const eyeZ = camera.eyePos[2];
       const sortedVisGroups = this.visSortEntries;
       const groupInFrustum = this.groupInFrustumScratch;
-      for (let gi = 0; gi < sortedVisGroups.length; gi++) {
-        const entry = sortedVisGroups[gi];
-        const g = entry.g;
-        const vc = mainVisCounts[g.groupIndex];
-        const anyIn = vc > 0;
-        entry.inFrustum = anyIn;
-        groupInFrustum[g.groupIndex] = anyIn ? 1 : 0;
-        if (!anyIn) {
-          entry.minD = 1e9;
+      let visGroupCnt = 0;
+      for (let gi = 0; gi < numGroups; gi++) {
+        const g = this.groups[gi];
+        const vc = mainVisCounts[gi];
+        if (vc === 0) {
+          groupInFrustum[gi] = 0;
           continue;
         }
-        const sp = g.instanceWorldSpheres;
-        let minD = 1e9;
+        groupInFrustum[gi] = 1;
+        let minD: number;
         if (g.mainUseCompact) {
-          // compactMainVisInstU16 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
-          const o = g.compactMainVisInstU16[0] * 4;
-          const dx = sp[o] - eyeX, dy = sp[o + 1] - eyeY, dz = sp[o + 2] - eyeZ;
-          minD = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
+          minD = g.mainNearestDist;
         } else {
+          minD = 1e9;
+          const sp = g.instanceWorldSpheres;
           for (let i = 0; i < sp.length; i += 4) {
             const dx = sp[i] - eyeX, dy = sp[i + 1] - eyeY, dz = sp[i + 2] - eyeZ;
             const d = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[i + 3];
             if (d < minD) minD = d;
           }
         }
+        const entry = sortedVisGroups[visGroupCnt++];
+        entry.g = g;
         entry.minD = minD;
+        entry.inFrustum = true;
       }
-      sortedVisGroups.sort(cmpVisSortEntry);
+      this.activeVisGroupCount = visGroupCnt;
+      for (let i = 1; i < visGroupCnt; i++) {
+        const item = sortedVisGroups[i];
+        const keyD = item.minD;
+        let j = i - 1;
+        while (j >= 0 && sortedVisGroups[j].minD > keyD) {
+          sortedVisGroups[j + 1] = sortedVisGroups[j];
+          j--;
+        }
+        sortedVisGroups[j + 1] = item;
+      }
 
       // Update per-triangle compute culling parameters (32 bytes, dirty-checked -> 0 IPC on static config frames!)
       const triMaxMip = Math.max(0, targets.hizMipCount - 1);
@@ -4758,10 +5089,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Pack exact front-to-back per-instance workgroup list for single-dispatch cull_scene_all
       // (zero empty 2D rectangular waves, zero inter-asset GPU barriers, O(1) L0-cached lookup!)
       const mainWork = this.mainCullWorkU32;
-      for (let i = 0; i < sortedVisGroups.length; i++) {
-        const entry = sortedVisGroups[i];
-        if (!entry.inFrustum) continue;
-        const g = entry.g;
+      for (let i = 0; i < visGroupCnt; i++) {
+        const g = sortedVisGroups[i].g;
         const gi = g.groupIndex;
         const mvc = mainVisCounts[gi];
         const mwg = mainMaxWgX[gi];
@@ -4771,32 +5100,29 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           continue;
         }
         const visWg = g.mainVisWgU16;
-        let groupWgs = 0;
-        for (let s = 0; s < mvc; s++) {
-          groupWgs += visWg[s] & 0x7fff;
-        }
-        if (totalMainWgs + groupWgs > MAX_MAIN_CULL_WGS) {
-          if (!needLegacyMainUpload) {
-            // Rare >65K-workgroup overflow: mirror this compact group into legacy allInstUniformBuf so cullPipeline works!
-            this.fillInstUniforms(
-              g, gi, mainVisCounts, mainMaxWgX, false,
-              camera.viewProjMatrix, cullPlanes, camera.eyePos, cullEye, projScale,
-              settings.errorThresholdPx, this.frameIndex, settings.visMode, cullFlags,
-              camera.near, targets, useHiZ, true,
-              useHiZ ? this.prevViewMat : camera.viewMatrix,
-              useHiZ ? this.prevProjMat : camera.projMatrix,
-              camera.viewMatrix, camera.projMatrix
-            );
-            this.device.queue.writeBuffer(
-              this.allInstUniformBuf!,
-              g.mainUniformOffset,
-              this.allInstUniformArr!,
-              g.mainUniformOffset,
-              INST_UNIFORM_STRIDE
-            );
+        if (totalMainWgs + mvc * mwg > MAX_MAIN_CULL_WGS) {
+          let groupWgs = 0;
+          for (let s = 0; s < mvc; s++) groupWgs += visWg[s] & 0x7fff;
+          if (totalMainWgs + groupWgs > MAX_MAIN_CULL_WGS) {
+            if (!needLegacyMainUpload) {
+              // Rare >65K-workgroup overflow: mirror this compact group into legacy allInstUniformBuf so cullPipeline works!
+              this.writeLegacyInstUniforms(
+                g, false, camera.viewProjMatrix, cullPlanes, camera.eyePos, cullEye,
+                projScale, settings.errorThresholdPx, this.frameIndex, settings.visMode,
+                camera.near, targets, useHiZ, hizView, hizProj, camera.viewMatrix, camera.projMatrix,
+                mvc, 1, g.totalClusterWgX
+              );
+              this.device.queue.writeBuffer(
+                this.allInstUniformBuf!,
+                g.mainUniformOffset,
+                this.allInstUniformArr!,
+                g.mainUniformOffset,
+                INST_UNIFORM_STRIDE
+              );
+            }
+            mainFallbackGroups.push(g);
+            continue;
           }
-          mainFallbackGroups.push(g);
-          continue;
         }
         const grpBits = (gi & 63) << 26;
         for (let s = 0; s < mvc; s++) {
@@ -4882,18 +5208,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // =========================================================================
       // PASS 1: UNIFIED SINGLE-DISPATCH GPU MICRO-LOD CULLING (ZERO BARRIERS!)
       // =========================================================================
-      const cullPass = encoder.beginComputePass({
-        label: 'vgm-scene-cull-all',
-        ...(recordTs && querySet
-          ? {
-              timestampWrites: {
-                querySet,
-                beginningOfPassWriteIndex: 0,
-                endOfPassWriteIndex: 1,
-              },
-            }
-          : {}),
-      });
+      if (recordTs && querySet) {
+        this.cullPassTs.querySet = querySet;
+        this.cullPassDesc.timestampWrites = this.cullPassTs;
+      } else {
+        this.cullPassDesc.timestampWrites = undefined;
+      }
+      const cullPass = encoder.beginComputePass(this.cullPassDesc);
 
       cullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       // Single-dispatch parallel control reset + MVP/Hi-Z prepass across ALL asset groups (0 inter-group barriers!)
@@ -4990,8 +5311,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     this.lastCpuToGpuBytes = uploadedBytes;
-    this.steadyStateBytesWindow.push(uploadedBytes);
-    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
+    this.steadyStateBytesRing[this.steadyStateBytesIdx] = uploadedBytes;
+    this.steadyStateBytesIdx = (this.steadyStateBytesIdx + 1) % 12;
+    if (this.steadyStateBytesCount < 12) this.steadyStateBytesCount++;
 
     // =========================================================================
     // PASS 2: 2048x2048 VIRTUALIZED SUN SHADOW MAP PASS (SKIPPED WHEN CACHED!)
@@ -4999,25 +5321,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const shadVisCounts = this.shadVisCountsScratch;
     const groupInFrustum = this.groupInFrustumScratch;
     if (shouldUpdateShadow) {
-      const shadowPass = encoder.beginRenderPass({
-        label: 'vgm-scene-shadow-pass',
-        colorAttachments: [],
-        depthStencilAttachment: {
-          view: this.shadowMapView,
-          depthClearValue: 1.0,
-          depthLoadOp: 'clear',
-          depthStoreOp: 'store',
-        },
-        ...(recordTs && querySet
-          ? {
-              timestampWrites: {
-                querySet,
-                beginningOfPassWriteIndex: 6,
-                endOfPassWriteIndex: 7,
-              },
-            }
-          : {}),
-      });
+      this.shadowDepthAtt.view = this.shadowMapView;
+      if (recordTs && querySet) {
+        this.shadowPassTs.querySet = querySet;
+        this.shadowPassDesc.timestampWrites = this.shadowPassTs;
+      } else {
+        this.shadowPassDesc.timestampWrites = undefined;
+      }
+      const shadowPass = encoder.beginRenderPass(this.shadowPassDesc);
       if (recordTs && querySet) tsMask |= 8; // bit 3: shadow [6..7]
       shadowPass.setPipeline(this.shadowDepthPipeline);
       if (useUnifiedShadow && this.shadowDepthAllBG) {
@@ -5040,13 +5351,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       if (this.overlayHooks?.renderShadowPass) {
-        this.overlayHooks.renderShadowPass({
-          device: this.device,
-          pass: shadowPass,
-          shadowViewProj: activeShadowVP,
-          sunDir,
-          timeSec,
-        });
+        const sCtx = this.shadowOverlayCtxScratch;
+        sCtx.pass = shadowPass;
+        sCtx.shadowViewProj = activeShadowVP;
+        sCtx.timeSec = timeSec;
+        this.overlayHooks.renderShadowPass(sCtx);
       }
       shadowPass.end();
     }
@@ -5057,30 +5366,20 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // indirect buckets (192 / 288 / 384 verts) eliminate wasted degenerate VS lanes!
     // =========================================================================
     const runP2Active = runPhase2 && !skipStaticCull && Boolean(this.visDrawBG && this.allMainCtrlBuf);
-    const visPass = encoder.beginRenderPass({
-      label: 'vgm-scene-visbuffer-pass',
-      colorAttachments: [
-        {
-          view: targets.visView,
-          clearValue: { r: 0, g: 0, b: 0, a: 0 },
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
-      depthStencilAttachment: {
-        view: targets.depthView,
-        depthClearValue: 1.0,
-        depthLoadOp: 'clear',
-        depthStoreOp: 'store',
-      },
-      ...(recordTs && querySet
-        ? {
-            timestampWrites: runP2Active
-              ? { querySet, beginningOfPassWriteIndex: 8 }
-              : { querySet, beginningOfPassWriteIndex: 8, endOfPassWriteIndex: 9 },
-          }
-        : {}),
-    });
+    this.visColorAtt.view = targets.visView;
+    this.visDepthAtt.view = targets.depthView;
+    if (recordTs && querySet) {
+      if (runP2Active) {
+        this.visPassTsBegin.querySet = querySet;
+        this.visPassDesc.timestampWrites = this.visPassTsBegin;
+      } else {
+        this.visPassTsBoth.querySet = querySet;
+        this.visPassDesc.timestampWrites = this.visPassTsBoth;
+      }
+    } else {
+      this.visPassDesc.timestampWrites = undefined;
+    }
+    const visPass = encoder.beginRenderPass(this.visPassDesc);
     if (recordTs && querySet) tsMask |= 16; // bit 4: visbuffer raster [8..9]
     // Single-draw compacted hardware VisBuffer pass: renders ONLY the ~17-28% surviving triangles across
     // ALL assets in ONE single drawIndirect call (zero bucket padding, zero bindGroup/pipeline switches)!
@@ -5103,7 +5402,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // =========================================================================
     if (runPhase2 && !skipStaticCull) {
       // Fuse Phase-1 Hi-Z build + Phase-2 dis-occlusion cull + tri-cull into ONE single compute pass!
-      const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-hiz-p2-cull' });
+      const p2CullPass = encoder.beginComputePass(this.p2CullPassDesc);
       this.encodeBuildHiZ(p2CullPass, targets, curIdx);
 
       p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
@@ -5148,24 +5447,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       p2CullPass.end();
 
       if (this.visDrawBG && this.allMainCtrlBuf) {
-        const visPassP2 = encoder.beginRenderPass({
-          label: 'vgm-scene-visbuffer-p2-pass',
-          colorAttachments: [
-            {
-              view: targets.visView,
-              loadOp: 'load',
-              storeOp: 'store',
-            },
-          ],
-          depthStencilAttachment: {
-            view: targets.depthView,
-            depthLoadOp: 'load',
-            depthStoreOp: 'store',
-          },
-          ...(recordTs && querySet && runP2Active
-            ? { timestampWrites: { querySet, endOfPassWriteIndex: 9 } }
-            : {}),
-        });
+        this.visP2ColorAtt.view = targets.visView;
+        this.visP2DepthAtt.view = targets.depthView;
+        if (recordTs && querySet && runP2Active) {
+          this.visPassP2TsEnd.querySet = querySet;
+          this.visPassP2Desc.timestampWrites = this.visPassP2TsEnd;
+        } else {
+          this.visPassP2Desc.timestampWrites = undefined;
+        }
+        const visPassP2 = encoder.beginRenderPass(this.visPassP2Desc);
         visPassP2.setPipeline(this.visMeshPipeline);
         visPassP2.setBindGroup(0, this.visDrawBG);
         visPassP2.drawIndirect(this.allMainCtrlBuf, 16);
@@ -5176,18 +5466,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // =========================================================================
     // PASS 4: HALF-RES GTAO + HI-Z PYRAMID + 16x16 VISIBILITY TILE CLASSIFY!
     // =========================================================================
-    const gtaoPass = encoder.beginComputePass({
-      label: 'vgm-scene-gtao-hiz-classify-pass',
-      ...(recordTs && querySet
-        ? {
-            timestampWrites: {
-              querySet,
-              beginningOfPassWriteIndex: 4,
-              endOfPassWriteIndex: 5,
-            },
-          }
-        : {}),
-    });
+    if (recordTs && querySet) {
+      this.gtaoPassTs.querySet = querySet;
+      this.gtaoPassDesc.timestampWrites = this.gtaoPassTs;
+    } else {
+      this.gtaoPassDesc.timestampWrites = undefined;
+    }
+    const gtaoPass = encoder.beginComputePass(this.gtaoPassDesc);
     // 8x8 Screen-Tile Visibility Buffer Classification + 16x16 Geometry-Occupancy Bitmask (~0.06ms GPU):
     // Runs FIRST inside gtaoPass so compute_gtao immediately skips open-floor/sky tiles bit-for-bit!
     gtaoPass.setBindGroup(0, targets.visClassifyBG);
@@ -5232,16 +5517,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       willReadFeedback &&
       !settings.freezeLodCamera;
     if (runPostHizRequests) {
-      const warmupReqPass = encoder.beginComputePass({ label: 'vgm-scene-warmup-req' });
+      const warmupReqPass = encoder.beginComputePass(this.warmupReqPassDesc);
       warmupReqPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       warmupReqPass.setPipeline(this.cullWarmupRequestsPipeline);
       const sortedVisGroups = this.visSortEntries;
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
-      for (let i = 0; i < sortedVisGroups.length; i++) {
-        const entry = sortedVisGroups[i];
-        if (!entry.inFrustum) continue;
-        const g = entry.g;
+      const visCnt = this.activeVisGroupCount;
+      for (let i = 0; i < visCnt; i++) {
+        const g = sortedVisGroups[i].g;
         const mvc = mainVisCounts[g.groupIndex];
         const mwg = mainMaxWgX[g.groupIndex];
         if (mvc > 0 && mwg > 0) {
@@ -5262,31 +5546,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // =========================================================================
     // PASS 5: DEFERRED VISIBILITY-BUFFER 16x16 TILE HDR PBR + FLOOR + SKY!
     // =========================================================================
-    const mainPass = encoder.beginRenderPass({
-      label: 'vgm-scene-main-hdr-pass',
-      colorAttachments: [
-        {
-          view: hdrView,
-          clearValue: { r: 0.02, g: 0.02, b: 0.03, a: 1.0 },
-          loadOp: 'clear',
-          storeOp: 'store',
-        },
-      ],
-      depthStencilAttachment: {
-        view: targets.depthView,
-        depthLoadOp: 'load',
-        depthStoreOp: 'store',
-      },
-      ...(recordTs && querySet
-        ? {
-            timestampWrites: {
-              querySet,
-              beginningOfPassWriteIndex: 2,
-              endOfPassWriteIndex: 3,
-            },
-          }
-        : {}),
-    });
+    this.mainColorAtt.view = hdrView;
+    this.mainDepthAtt.view = targets.depthView;
+    if (recordTs && querySet) {
+      this.mainPassTs.querySet = querySet;
+      this.mainPassDesc.timestampWrites = this.mainPassTs;
+    } else {
+      this.mainPassDesc.timestampWrites = undefined;
+    }
+    const mainPass = encoder.beginRenderPass(this.mainPassDesc);
 
     // Unified 2-draw texture_2d_array 8x8 VisBuffer resolve (1 UV draw + 1 Triplanar draw:
     // eliminates 30+ per-asset setBindGroup/drawIndirect calls & 100% of cross-asset tile discard overdraw!),
@@ -5325,19 +5593,17 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (this.overlayHooks?.renderMainPassOpaque) {
-      this.overlayHooks.renderMainPassOpaque({
-        device: this.device,
-        pass: mainPass,
-        shadowMapView: this.shadowMapView,
-        shadowCmpSampler: this.shadowCmpSampler,
-        noiseLutView: this.noiseLutView,
-        camera,
-        shadowViewProj: activeShadowVP,
-        sunDir,
-        width,
-        height,
-        timeSec,
-      });
+      const mCtx = this.mainOpaqueOverlayCtxScratch;
+      mCtx.pass = mainPass;
+      mCtx.shadowMapView = this.shadowMapView;
+      mCtx.shadowCmpSampler = this.shadowCmpSampler;
+      mCtx.noiseLutView = this.noiseLutView;
+      mCtx.camera = camera;
+      mCtx.shadowViewProj = activeShadowVP;
+      mCtx.width = width;
+      mCtx.height = height;
+      mCtx.timeSec = timeSec;
+      this.overlayHooks.renderMainPassOpaque(mCtx);
       // Re-bind lightBG at group 1 after host pipeline switch so floor/sky shaders see valid group 1!
       mainPass.setBindGroup(1, targets.lightBG);
     }
@@ -5360,21 +5626,19 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // PASS 5B: OPTIONAL HOST-APP RIGID PBR + ADDITIVE HDR GLOW OVERLAYS
     // =========================================================================
     if (this.overlayHooks?.renderHdrPass) {
-      this.overlayHooks.renderHdrPass({
-        device: this.device,
-        encoder,
-        hdrView,
-        depthView: targets.depthView,
-        shadowMapView: this.shadowMapView,
-        shadowCmpSampler: this.shadowCmpSampler,
-        noiseLutView: this.noiseLutView,
-        camera,
-        shadowViewProj: activeShadowVP,
-        sunDir,
-        width,
-        height,
-        timeSec,
-      });
+      const hCtx = this.hdrOverlayCtxScratch;
+      hCtx.encoder = encoder;
+      hCtx.hdrView = hdrView;
+      hCtx.depthView = targets.depthView;
+      hCtx.shadowMapView = this.shadowMapView;
+      hCtx.shadowCmpSampler = this.shadowCmpSampler;
+      hCtx.noiseLutView = this.noiseLutView;
+      hCtx.camera = camera;
+      hCtx.shadowViewProj = activeShadowVP;
+      hCtx.width = width;
+      hCtx.height = height;
+      hCtx.timeSec = timeSec;
+      this.overlayHooks.renderHdrPass(hCtx);
     }
 
     // =========================================================================
@@ -5382,26 +5646,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // =========================================================================
     if (recordTs && querySet) tsMask |= 4 | 2; // bit 2: gtao/hiz [4..5], bit 1: main [2..3]
     if (settings.visMode === 0) {
-      const volMarchPass = encoder.beginRenderPass({
-        label: 'vgm-scene-vol-march-pass',
-        colorAttachments: [
-          {
-            view: targets.volHalfView,
-            clearValue: { r: 0, g: 0, b: 0, a: 1 },
-            loadOp: 'clear',
-            storeOp: 'store',
-          },
-        ],
-        ...(recordTs && querySet
-          ? {
-              timestampWrites: {
-                querySet,
-                beginningOfPassWriteIndex: 10,
-                endOfPassWriteIndex: 11,
-              },
-            }
-          : {}),
-      });
+      this.volColorAtt.view = targets.volHalfView;
+      if (recordTs && querySet) {
+        this.volPassTs.querySet = querySet;
+        this.volMarchPassDesc.timestampWrites = this.volPassTs;
+      } else {
+        this.volMarchPassDesc.timestampWrites = undefined;
+      }
+      const volMarchPass = encoder.beginRenderPass(this.volMarchPassDesc);
       if (recordTs && querySet) tsMask |= 32; // bit 5: volumetric [10..11]
       volMarchPass.setPipeline(this.volMarchPipeline);
       volMarchPass.setBindGroup(0, targets.volMarchBG);
@@ -5434,7 +5686,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.lookaheadDirty = false;
     }
 
-    return { uploadedBytes, pendingFeedbackSlot, frameIndex: this.frameIndex, tsMask };
+    const resOut = this.renderFrameResultScratch;
+    resOut.uploadedBytes = uploadedBytes;
+    resOut.pendingFeedbackSlot = pendingFeedbackSlot;
+    resOut.frameIndex = this.frameIndex;
+    resOut.tsMask = tsMask;
+    return resOut;
   }
 
   beginFeedbackReadbacks(slotIdx: number, submittedFrame: number): void {
@@ -5541,11 +5798,12 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (!ss.isConverged) allConverged = false;
     }
 
-    const avgBytes =
-      this.steadyStateBytesWindow.length > 0
-        ? this.steadyStateBytesWindow.reduce((a, b) => a + b, 0) /
-          this.steadyStateBytesWindow.length
-        : this.lastCpuToGpuBytes;
+    let avgBytes = this.lastCpuToGpuBytes;
+    if (this.steadyStateBytesCount > 0) {
+      let sum = 0;
+      for (let i = 0; i < this.steadyStateBytesCount; i++) sum += this.steadyStateBytesRing[i];
+      avgBytes = sum / this.steadyStateBytesCount;
+    }
 
     return {
       assetId: this.scene.id,

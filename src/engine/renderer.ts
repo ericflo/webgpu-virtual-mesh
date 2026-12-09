@@ -1174,12 +1174,15 @@ export class VirtualMeshRenderer {
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
   }
 
+  private readonly sceneEncoderDesc: GPUCommandEncoderDescriptor = { label: 'vgm-scene-frame' };
+  private readonly submitSingleCmd: [GPUCommandBuffer] = [null as unknown as GPUCommandBuffer];
+
   renderFrame(snapCamera = false): void {
     if (this.isSceneMode && this.sceneRenderer) {
       const now = performance.now();
       const dtSec = Math.max(0.0001, (now - this.lastFrameTimestamp) * 0.001);
       this.lastFrameTimestamp = now;
-      const cpuStart = performance.now();
+      const cpuStart = now;
 
       const width = Math.max(1, this.canvas.width);
       const height = Math.max(1, this.canvas.height);
@@ -1188,12 +1191,12 @@ export class VirtualMeshRenderer {
       }
 
       const canvasView = this.context.getCurrentTexture().createView();
-      const timeSec = performance.now() * 0.001 - this.startTimeSec;
+      const timeSec = now * 0.001 - this.startTimeSec;
       const useTimestamps = this.gpuTimingEnabled && this.hasTimestampQuery && this.querySet !== null;
       const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
       const recordTs = querySlotIdx >= 0;
 
-      const encoder = this.device.createCommandEncoder({ label: 'vgm-scene-frame' });
+      const encoder = this.device.createCommandEncoder(this.sceneEncoderDesc);
       const res = this.sceneRenderer.renderFrame(
         encoder,
         this.camera,
@@ -1220,7 +1223,9 @@ export class VirtualMeshRenderer {
         );
       }
 
-      this.device.queue.submit([encoder.finish()]);
+      this.submitSingleCmd[0] = encoder.finish();
+      this.device.queue.submit(this.submitSingleCmd);
+      this.submitSingleCmd[0] = null as unknown as GPUCommandBuffer;
       this.frameIndex = res.frameIndex;
 
       if (res.pendingFeedbackSlot >= 0) {

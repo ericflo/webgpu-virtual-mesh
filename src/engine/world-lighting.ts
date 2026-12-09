@@ -10,7 +10,8 @@ export function computeSunShadowViewProj(
   focusPos: Vec3,
   sunDir: Vec3,
   halfExtent = 210.0,
-  depthRange = 640.0
+  depthRange = 640.0,
+  out?: Float32Array
 ): Mat4 {
   const lx = sunDir[0], ly = sunDir[1], lz = sunDir[2];
   const upX = 0, upY = 1, upZ = 0;
@@ -49,25 +50,25 @@ export function computeSunShadowViewProj(
   const invH = 1.0 / halfExtent;
   const invD = 1.0 / depthRange;
 
-  const out = new Float32Array(16);
-  out[0] = rx * invH;
-  out[1] = ux * invH;
-  out[2] = -lx * invD;
-  out[3] = 0;
+  const dst = out ?? new Float32Array(16);
+  dst[0] = rx * invH;
+  dst[1] = ux * invH;
+  dst[2] = -lx * invD;
+  dst[3] = 0;
 
-  out[4] = ry * invH;
-  out[5] = uy * invH;
-  out[6] = -ly * invD;
-  out[7] = 0;
+  dst[4] = ry * invH;
+  dst[5] = uy * invH;
+  dst[6] = -ly * invD;
+  dst[7] = 0;
 
-  out[8] = rz * invH;
-  out[9] = uz * invH;
-  out[10] = -lz * invD;
-  out[11] = 0;
+  dst[8] = rz * invH;
+  dst[9] = uz * invH;
+  dst[10] = -lz * invD;
+  dst[11] = 0;
 
-  out[12] = tx * invH;
-  out[13] = ty * invH;
-  out[14] = -tz * invD;
-  out[15] = 1;
-  return out;
+  dst[12] = tx * invH;
+  dst[13] = ty * invH;
+  dst[14] = -tz * invD;
+  dst[15] = 1;
+  return dst;
 }
