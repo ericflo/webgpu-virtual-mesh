@@ -2,31 +2,33 @@
 // Collapses N per-asset reset_scene_indirect dispatches (each triggering a full-GPU storage barrier
 // on shared allMainCtrlBuf / sceneInstMvpBuf) into ONE single parallel dispatchWorkgroups(numGroups)!
 
-struct SceneInstUniforms {
+// Shared per-frame camera & frustum header (512B written ONCE per slice instead of duplicated per asset!)
+struct FrameCullCamera {
   viewProj: mat4x4<f32>,
   frustumPlanes: array<vec4<f32>, 6>,
   camPosAndProjScale: vec4<f32>,
   cullCamPosAndThresh: vec4<f32>,
-  aabbMinAndPageStride: vec4<f32>,
-  aabbExtentAndTotalClusters: vec4<f32>,
-  params0: vec4<u32>,
-  params1: vec4<u32>,
-  matTintAndScale: vec4<f32>,
-  matExtra: vec4<f32>,
   prevView: mat4x4<f32>,
   prevProj: mat4x4<f32>,
-  hizInfo: vec4<u32>,
-  visInstMeta: vec4<u32>,
-  visInstPack: array<vec4<u32>, 16>,
-  visInstMaxWgX: array<vec4<u32>, 16>,
   curView: mat4x4<f32>,
   curProj: mat4x4<f32>,
+  hizInfo: vec4<u32>,
+  frameMeta: vec4<u32>, // x = frameIndex, y = visMode, z = baseFlags, w = maxGlobalVis
+  extraF: vec4<f32>,    // x = prioScale, y = isShadowF, z = nearPlane / maxLookPrio, w = 0
+  pad0: vec4<u32>,
 };
 
-// Exact 1280-byte stride matching INST_UNIFORM_STRIDE in allInstUniformBuf (1088B + 192B pad)
-struct SceneInstUniformSlot {
-  u: SceneInstUniforms,
-  padStrided: array<vec4<u32>, 12>,
+// Ultra-dense 384-byte (exact 3x 128B cache-line aligned!) per-asset cull slot:
+// ALL hot cull_scene_all metadata (params1, offsets, visInstMeta, bypassMask, pageStride) sits in Cache Line 0 (0..95B)!
+struct CompactGroupCullSlot {
+  params1: vec4<u32>,
+  offsets: vec4<u32>,
+  visInstMeta: vec4<u32>, // x = visCount, y = useCompact, z = full flags (baseFlags | hasBypass), w = globalInstOffset
+  bypassMask: vec4<u32>,  // 128-bit per-slot hasBypass bitmask
+  aabbMinAndPageStride: vec4<f32>,
+  aabbExtentAndTotalClusters: vec4<f32>,
+  padAlign: array<vec4<u32>, 2>,
+  visInstPack: array<vec4<u32>, 16>,
 };
 
 struct MeshInstance {
@@ -89,9 +91,10 @@ struct SceneAllControl {
   groups: array<SceneControlBlock>,
 };
 
-@group(0) @binding(0) var<storage, read> allUniforms: array<SceneInstUniformSlot>;
+@group(0) @binding(0) var<storage, read> allGroups: array<CompactGroupCullSlot>;
 @group(0) @binding(3) var<storage, read> allInstances: array<MeshInstance>;
 @group(0) @binding(5) var<storage, read_write> allCtrl: SceneAllControl;
+@group(0) @binding(9) var<uniform> cam: FrameCullCamera;
 @group(0) @binding(10) var<storage, read_write> cInstMvpNorm: array<mat4x4<f32>>;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
@@ -100,15 +103,15 @@ struct SceneAllControl {
 var<workgroup> smInstHizMask: array<atomic<u32>, 4>;
 
 fn getVisInstIdx(groupIdx: u32, slot: u32) -> u32 {
-  if (allUniforms[groupIdx].u.visInstMeta.y == 0u) { return slot; }
+  if (allGroups[groupIdx].visInstMeta.y == 0u) { return slot; }
   let vecIdx = slot >> 3u;
   let compIdx = (slot >> 1u) & 3u;
   let halfShift = (slot & 1u) * 16u;
-  return (allUniforms[groupIdx].u.visInstPack[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
+  return (allGroups[groupIdx].visInstPack[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
 }
 
-fn isOccludedByHiZEx(groupIdx: u32, sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
-  let hizInfo = allUniforms[groupIdx].u.hizInfo;
+fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
+  let hizInfo = cam.hizInfo;
   let hizW0 = hizInfo.x;
   let hizH0 = hizInfo.y;
   let maxMip = hizInfo.z;
@@ -116,18 +119,18 @@ fn isOccludedByHiZEx(groupIdx: u32, sphereIn: vec4<f32>, forceCurrent: bool) -> 
     return false;
   }
 
-  let isMotion = !forceCurrent && ((allUniforms[groupIdx].u.params0.z & 64u) != 0u);
+  let isMotion = !forceCurrent && ((cam.frameMeta.z & 64u) != 0u);
   let rScale = select(1.03, 1.14, isMotion);
   let r = sphereIn.w * rScale;
-  var vMat = allUniforms[groupIdx].u.prevView;
-  var pMat = allUniforms[groupIdx].u.prevProj;
+  var vMat = cam.prevView;
+  var pMat = cam.prevProj;
   if (forceCurrent) {
-    vMat = allUniforms[groupIdx].u.curView;
-    pMat = allUniforms[groupIdx].u.curProj;
+    vMat = cam.curView;
+    pMat = cam.curProj;
   }
   let viewC = (vMat * vec4<f32>(sphereIn.xyz, 1.0)).xyz;
   let z = -viewC.z;
-  let nearP = max(allUniforms[groupIdx].u.matExtra.z, 0.1);
+  let nearP = max(cam.extraF.z, 0.1);
   if (z - r <= nearP + 0.05) {
     return false;
   }
@@ -294,25 +297,25 @@ fn reset_scene_all(
   }
   workgroupBarrier();
 
-  let visMeta = allUniforms[groupIdx].u.visInstMeta;
+  let visMeta = allGroups[groupIdx].visInstMeta;
   let visCount = visMeta.x;
   let globalInstOffset = visMeta.w;
   if (visCount > 0u) {
-    let params0 = allUniforms[groupIdx].u.params0;
-    let params1 = allUniforms[groupIdx].u.params1;
-    let matExtra = allUniforms[groupIdx].u.matExtra;
-    let hizInfo = allUniforms[groupIdx].u.hizInfo;
-    let vp = allUniforms[groupIdx].u.viewProj;
+    let baseFlags = cam.frameMeta.z;
+    let params1 = allGroups[groupIdx].params1;
+    let isShadowF = cam.extraF.y;
+    let hizInfo = cam.hizInfo;
+    let vp = cam.viewProj;
     let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (params1.w & 2u) != 0u);
-    let aMin = allUniforms[groupIdx].u.aabbMinAndPageStride.xyz;
-    let aExtQ = allUniforms[groupIdx].u.aabbExtentAndTotalClusters.xyz * invPosMax;
-    let doInstHiZ = (matExtra.y <= 0.5) && ((params0.z & 16u) != 0u) && (hizInfo.w != 0u);
-    let runPhase2 = (matExtra.y <= 0.5) && ((params0.z & 512u) != 0u);
+    let aMin = allGroups[groupIdx].aabbMinAndPageStride.xyz;
+    let aExtQ = allGroups[groupIdx].aabbExtentAndTotalClusters.xyz * invPosMax;
+    let doInstHiZ = (isShadowF <= 0.5) && ((baseFlags & 16u) != 0u) && (hizInfo.w != 0u);
+    let runPhase2 = (isShadowF <= 0.5) && ((baseFlags & 512u) != 0u);
     for (var s = lid.x; s < visCount; s = s + 64u) {
       let idx = getVisInstIdx(groupIdx, s);
       let gInst = globalInstOffset + idx;
       let isDynamic = allInstances[gInst].instInfo.w > 0.5;
-      let occlPrev = doInstHiZ && !isDynamic && isOccludedByHiZEx(groupIdx, allInstances[gInst].worldSphere, false);
+      let occlPrev = doInstHiZ && !isDynamic && isOccludedByHiZEx(allInstances[gInst].worldSphere, false);
       if (!occlPrev && s < 128u) {
         atomicOr(&smInstHizMask[s >> 5u], 1u << (s & 31u));
       }
@@ -347,7 +350,7 @@ fn reset_scene_phase2_all(
   }
   workgroupBarrier();
 
-  let visMeta = allUniforms[groupIdx].u.visInstMeta;
+  let visMeta = allGroups[groupIdx].visInstMeta;
   let visCount = min(visMeta.x, 128u);
   let globalInstOffset = visMeta.w;
   for (var s = lid.x; s < visCount; s = s + 64u) {
@@ -358,7 +361,7 @@ fn reset_scene_phase2_all(
     }
     let idx = getVisInstIdx(groupIdx, s);
     let gInst = globalInstOffset + idx;
-    if (!isOccludedByHiZEx(groupIdx, allInstances[gInst].worldSphere, true)) {
+    if (!isOccludedByHiZEx(allInstances[gInst].worldSphere, true)) {
       atomicOr(&smInstHizMask[wIdx], bit);
     }
   }

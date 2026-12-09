@@ -7,33 +7,33 @@ const PAGE_NOT_RESIDENT: u32 = 0xFFFFFFFFu;
 const INVALID_GROUP: u32 = 0xFFFFFFFFu;
 override SPEC_ENABLE_HIZ: bool = true;
 
-struct SceneInstUniforms {
+// Shared per-frame camera & frustum header (512B written ONCE per slice -> 55x fewer GPU L1 cache lines!)
+struct FrameCullCamera {
   viewProj: mat4x4<f32>,
   frustumPlanes: array<vec4<f32>, 6>,
   camPosAndProjScale: vec4<f32>,
   cullCamPosAndThresh: vec4<f32>,
-  aabbMinAndPageStride: vec4<f32>,
-  aabbExtentAndTotalClusters: vec4<f32>,
-  params0: vec4<u32>,
-  params1: vec4<u32>,
-  matTintAndScale: vec4<f32>,
-  matExtra: vec4<f32>,
   prevView: mat4x4<f32>,
   prevProj: mat4x4<f32>,
-  hizInfo: vec4<u32>,
-  visInstMeta: vec4<u32>,
-  visInstPack: array<vec4<u32>, 16>,
-  visInstMaxWgX: array<vec4<u32>, 16>,
   curView: mat4x4<f32>,
   curProj: mat4x4<f32>,
+  hizInfo: vec4<u32>,
+  frameMeta: vec4<u32>, // x = frameIndex, y = visMode, z = baseFlags, w = maxGlobalVis
+  extraF: vec4<f32>,    // x = prioScale, y = isShadowF, z = nearPlane / maxLookPrio, w = 0
+  pad0: vec4<u32>,
 };
 
-// Exact 1280-byte stride matching INST_UNIFORM_STRIDE in allInstUniformBuf (1088B + 16B offsets + 176B pad)
-// offsets: x = clusterMetaWordOffset, y = pageTableWordOffset, z = groupReqWordOffset, w = pageUseWordOffset
-struct SceneInstUniformSlot {
-  u: SceneInstUniforms,
+// Ultra-dense 384-byte (exact 3x 128B cache-line aligned!) per-asset cull slot:
+// ALL hot cull_scene_all metadata (params1, offsets, visInstMeta, bypassMask, pageStride) sits in Cache Line 0 (0..95B)!
+struct CompactGroupCullSlot {
+  params1: vec4<u32>,
   offsets: vec4<u32>,
-  padStrided: array<vec4<u32>, 11>,
+  visInstMeta: vec4<u32>, // x = visCount, y = useCompact, z = full flags (baseFlags | hasBypass), w = globalInstOffset
+  bypassMask: vec4<u32>,  // 128-bit per-slot hasBypass bitmask (replaces 256B visInstMaxWgX!)
+  aabbMinAndPageStride: vec4<f32>,
+  aabbExtentAndTotalClusters: vec4<f32>,
+  padAlign: array<vec4<u32>, 2>,
+  visInstPack: array<vec4<u32>, 16>,
 };
 
 struct MeshInstance {
@@ -107,9 +107,9 @@ struct SceneAllControl {
   groups: array<SceneControlBlock>,
 };
 
-// 1 uniform buffer + exactly 8 storage buffers (100% WebGPU 1.0 Core portable!)
+// 2 uniform buffers (cullWork + hardware-L0-constant-cached cam) + exactly 8 storage buffers (100% WebGPU 1.0 Core portable!)
 @group(0) @binding(0) var<uniform> cullWork: array<vec4<u32>, 4096>;
-@group(0) @binding(1) var<storage, read> allUniforms: array<SceneInstUniformSlot>;
+@group(0) @binding(1) var<storage, read> allGroups: array<CompactGroupCullSlot>;
 @group(0) @binding(2) var<storage, read> allClustersRaw: array<u32>;
 @group(0) @binding(3) var<storage, read> allPageTable: array<u32>;
 @group(0) @binding(4) var<storage, read> allInstances: array<MeshInstance>;
@@ -117,6 +117,7 @@ struct SceneAllControl {
 @group(0) @binding(6) var<storage, read_write> allCtrl: SceneAllControl;
 @group(0) @binding(7) var<storage, read_write> allFeedback: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read> cPagePool: array<u32>;
+@group(0) @binding(9) var<uniform> cam: FrameCullCamera;
 
 @group(1) @binding(0) var cHizTex: texture_2d<f32>;
 @group(1) @binding(1) var cHizTexCur: texture_2d<f32>;
@@ -139,14 +140,11 @@ fn getVisInstIdx(groupIdx: u32, slot: u32) -> u32 {
   let vecIdx = slot >> 3u;
   let compIdx = (slot >> 1u) & 3u;
   let halfShift = (slot & 1u) * 16u;
-  return (allUniforms[groupIdx].u.visInstPack[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
+  return (allGroups[groupIdx].visInstPack[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
 }
 
-fn getVisInstMaxWgX(groupIdx: u32, slot: u32) -> u32 {
-  let vecIdx = slot >> 3u;
-  let compIdx = (slot >> 1u) & 3u;
-  let halfShift = (slot & 1u) * 16u;
-  return (allUniforms[groupIdx].u.visInstMaxWgX[vecIdx][compIdx] >> halfShift) & 0xFFFFu;
+fn hasVisInstBypass(groupIdx: u32, slot: u32) -> bool {
+  return ((allGroups[groupIdx].bypassMask[slot >> 5u] >> (slot & 31u)) & 1u) != 0u;
 }
 
 fn transformSphereMat(s: vec4<f32>, m: mat4x4<f32>, sc: f32) -> vec4<f32> {
@@ -159,19 +157,19 @@ fn projectError(worldErr: f32, sphere: vec4<f32>, camPos: vec3<f32>, projScale: 
   return (worldErr * projScale) / dist;
 }
 
-fn sphereInFrustum(groupIdx: u32, sphere: vec4<f32>) -> bool {
-  // Test NEAR (4) first -> rejects behind-camera clusters on plane 1 instead of plane 5!
-  let p4 = allUniforms[groupIdx].u.frustumPlanes[4u];
+fn sphereInFrustum(sphere: vec4<f32>) -> bool {
+  // Single L0/L1-resident camera frustum shared across all asset groups! Test NEAR (4) first.
+  let p4 = cam.frustumPlanes[4u];
   if (dot(p4.xyz, sphere.xyz) + p4.w < -sphere.w) { return false; }
-  let p0 = allUniforms[groupIdx].u.frustumPlanes[0u];
+  let p0 = cam.frustumPlanes[0u];
   if (dot(p0.xyz, sphere.xyz) + p0.w < -sphere.w) { return false; }
-  let p1 = allUniforms[groupIdx].u.frustumPlanes[1u];
+  let p1 = cam.frustumPlanes[1u];
   if (dot(p1.xyz, sphere.xyz) + p1.w < -sphere.w) { return false; }
-  let p5 = allUniforms[groupIdx].u.frustumPlanes[5u];
+  let p5 = cam.frustumPlanes[5u];
   if (dot(p5.xyz, sphere.xyz) + p5.w < -sphere.w) { return false; }
-  let p2 = allUniforms[groupIdx].u.frustumPlanes[2u];
+  let p2 = cam.frustumPlanes[2u];
   if (dot(p2.xyz, sphere.xyz) + p2.w < -sphere.w) { return false; }
-  let p3 = allUniforms[groupIdx].u.frustumPlanes[3u];
+  let p3 = cam.frustumPlanes[3u];
   if (dot(p3.xyz, sphere.xyz) + p3.w < -sphere.w) { return false; }
   return true;
 }
@@ -218,8 +216,8 @@ fn isBackfaceCulledLocal(
   return (c * cosT - s * cutoff) > localSphere.w;
 }
 
-fn isOccludedByHiZEx(groupIdx: u32, sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
-  let hizInfo = allUniforms[groupIdx].u.hizInfo;
+fn isOccludedByHiZEx(sphereIn: vec4<f32>, forceCurrent: bool) -> bool {
+  let hizInfo = cam.hizInfo;
   let hizW0 = hizInfo.x;
   let hizH0 = hizInfo.y;
   let maxMip = hizInfo.z;
@@ -227,18 +225,18 @@ fn isOccludedByHiZEx(groupIdx: u32, sphereIn: vec4<f32>, forceCurrent: bool) -> 
     return false;
   }
 
-  let isMotion = !forceCurrent && ((allUniforms[groupIdx].u.params0.z & 64u) != 0u);
+  let isMotion = !forceCurrent && ((cam.frameMeta.z & 64u) != 0u);
   let rScale = select(1.03, 1.14, isMotion);
   let r = sphereIn.w * rScale;
-  var vMat = allUniforms[groupIdx].u.prevView;
-  var pMat = allUniforms[groupIdx].u.prevProj;
+  var vMat = cam.prevView;
+  var pMat = cam.prevProj;
   if (forceCurrent) {
-    vMat = allUniforms[groupIdx].u.curView;
-    pMat = allUniforms[groupIdx].u.curProj;
+    vMat = cam.curView;
+    pMat = cam.curProj;
   }
   let viewC = (vMat * vec4<f32>(sphereIn.xyz, 1.0)).xyz;
   let z = -viewC.z;
-  let nearP = max(allUniforms[groupIdx].u.matExtra.z, 0.1);
+  let nearP = max(cam.extraF.z, 0.1);
   if (z - r <= nearP + 0.05) {
     return false;
   }
@@ -365,10 +363,10 @@ fn cull_scene_all(
   let localWgX = workWord & 0x7FFFFu;
   let cid = localWgX * 64u + lid.x;
 
-  let params1 = allUniforms[groupIdx].u.params1;
+  let params1 = allGroups[groupIdx].params1;
   let totalClusters = params1.z;
-  let flags = allUniforms[groupIdx].u.params0.z;
-  let maxVis = allUniforms[groupIdx].u.params0.w;
+  let flags = allGroups[groupIdx].visInstMeta.z;
+  let maxVis = cam.frameMeta.w;
   let wantStats = (flags & 128u) != 0u;
   let hizActive = select(
     true,
@@ -388,8 +386,8 @@ fn cull_scene_all(
     if (cid >= totalClusters || !hizActive) { break; }
 
     let instIdx = getVisInstIdx(groupIdx, visSlot);
-    let globalInstIdx = allUniforms[groupIdx].u.visInstMeta.w + instIdx;
-    let offsets = allUniforms[groupIdx].offsets;
+    let globalInstIdx = allGroups[groupIdx].visInstMeta.w + instIdx;
+    let offsets = allGroups[groupIdx].offsets;
     let cmOff = offsets.x;
     let ptOff = offsets.y;
     let reqOff = offsets.z;
@@ -398,16 +396,15 @@ fn cull_scene_all(
 
     let instInfo = allInstances[globalInstIdx].instInfo;
     let sc = instInfo.x;
-    let cullCamPos = allUniforms[groupIdx].u.cullCamPosAndThresh.xyz;
-    let errorThreshold = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
-    let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
+    let cullCamPos = cam.cullCamPosAndThresh.xyz;
+    let errorThreshold = cam.cullCamPosAndThresh.w;
+    let projScale = cam.camPosAndProjScale.w;
 
     let hotBase = cmOff + cid * 6u;
     let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
     let lodAndGroup = allClustersRaw[hotBase + 5u];
     let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
-    let rawMaxWgX = getVisInstMaxWgX(groupIdx, visSlot);
-    let hasBypass = ((flags & 256u) != 0u) && ((rawMaxWgX & 0x8000u) != 0u);
+    let hasBypass = ((flags & 256u) != 0u) && hasVisInstBypass(groupIdx, visSlot);
     let isUniformScale = instInfo.z > 0.5;
     var lCam = vec3<f32>(0.0);
     if (isUniformScale) {
@@ -499,7 +496,7 @@ fn cull_scene_all(
     let recordStats = isReady && wantStats;
     let model = allInstances[globalInstIdx].model;
     let wCullSphere = transformSphereMat(cullSphere, model, sc);
-    if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) {
+    if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) {
       if (recordStats) { atomicAdd(&smCullStats[0u], 1u); }
       break;
     }
@@ -508,7 +505,7 @@ fn cull_scene_all(
       if (recordStats) { atomicAdd(&smCullStats[1u], 1u); }
       break;
     }
-    if (SPEC_ENABLE_HIZ && (flags & 16u) != 0u && (instInfo.w <= 0.5) && isOccludedByHiZEx(groupIdx, wCullSphere, false)) {
+    if (SPEC_ENABLE_HIZ && (flags & 16u) != 0u && (instInfo.w <= 0.5) && isOccludedByHiZEx(wCullSphere, false)) {
       if (recordStats && (flags & 512u) == 0u) { atomicAdd(&smCullStats[2u], 1u); }
       break;
     }
@@ -522,7 +519,7 @@ fn cull_scene_all(
       break;
     }
 
-    let curF = allUniforms[groupIdx].u.params0.x;
+    let curF = cam.frameMeta.x;
     let deferLruToWarmup = waitingHizWarmup && wantStats;
     if (!deferLruToWarmup && atomicLoad(&allFeedback[useOff + pageId]) != curF) {
       atomicStore(&allFeedback[useOff + pageId], curF);
@@ -596,7 +593,7 @@ fn cull_scene_all(
     let localSlot = select(countOneBits(m0 & maskBelow), c0 + countOneBits(m1 & maskBelow), wIdx != 0u);
     let gi = smCullBaseGi + localSlot;
     if (gi < maxVis) {
-      let pageStrideWords = bitcast<u32>(allUniforms[groupIdx].u.aabbMinAndPageStride.w);
+      let pageStrideWords = bitcast<u32>(allGroups[groupIdx].aabbMinAndPageStride.w);
       let clusterBaseWord = savedSlot * pageStrideWords + savedClusterDataOff;
       let hasUvs = (params1.w & 1u) != 0u;
       let h0 = cPagePool[clusterBaseWord + 0u];
@@ -643,13 +640,13 @@ fn cull_lookahead_all(
   let localWgX = workWord & 0x7FFFFu;
   let cid = localWgX * 64u + lid.x;
 
-  let params1 = allUniforms[groupIdx].u.params1;
+  let params1 = allGroups[groupIdx].params1;
   let totalClusters = params1.z;
   if (cid >= totalClusters) { return; }
 
   let instIdx = getVisInstIdx(groupIdx, visSlot);
-  let globalInstIdx = allUniforms[groupIdx].u.visInstMeta.w + instIdx;
-  let offsets = allUniforms[groupIdx].offsets;
+  let globalInstIdx = allGroups[groupIdx].visInstMeta.w + instIdx;
+  let offsets = allGroups[groupIdx].offsets;
   let cmOff = offsets.x;
   let ptOff = offsets.y;
   let reqOff = offsets.z;
@@ -658,9 +655,9 @@ fn cull_lookahead_all(
 
   let instInfo = allInstances[globalInstIdx].instInfo;
   let sc = instInfo.x;
-  let lookPos = allUniforms[groupIdx].u.cullCamPosAndThresh.xyz;
-  let effThresh = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
-  let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
+  let lookPos = cam.cullCamPosAndThresh.xyz;
+  let effThresh = cam.cullCamPosAndThresh.w;
+  let projScale = cam.camPosAndProjScale.w;
 
   let hotBase = cmOff + cid * 6u;
   let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
@@ -734,9 +731,9 @@ fn cull_lookahead_all(
     }
     wantsFiner = ownErrPx > effThresh;
   }
-  let prioScale = allUniforms[groupIdx].u.matExtra.x;
-  let maxPrio = allUniforms[groupIdx].u.matExtra.z;
-  let flags = allUniforms[groupIdx].u.params0.z;
+  let prioScale = cam.extraF.x;
+  let maxPrio = cam.extraF.z;
+  let flags = cam.frameMeta.z;
 
   if (!wantsFiner) {
     if (!isReady) {
@@ -744,7 +741,7 @@ fn cull_lookahead_all(
       let prev = atomicMax(&allFeedback[reqOff + ownGroupId], prio);
       if (prev == 0u) { atomicAdd(&allCtrl.groups[groupIdx].requestedGroups, 1u); }
     } else if ((flags & 32u) != 0u) {
-      let curF = allUniforms[groupIdx].u.params0.x;
+      let curF = cam.frameMeta.x;
       if (atomicLoad(&allFeedback[useOff + pageId]) != curF) {
         atomicStore(&allFeedback[useOff + pageId], curF);
       }
@@ -767,7 +764,7 @@ fn cull_scene_phase2_all(
   let localWgX = workWord & 0x7FFFFu;
   let cid = localWgX * 64u + lid.x;
 
-  let params1 = allUniforms[groupIdx].u.params1;
+  let params1 = allGroups[groupIdx].params1;
   let totalClusters = params1.z;
   if (cid >= totalClusters) { return; }
 
@@ -778,9 +775,9 @@ fn cull_scene_phase2_all(
   if (!inP1 && !inP2) { return; }
 
   let instIdx = getVisInstIdx(groupIdx, visSlot);
-  let globalInstIdx = allUniforms[groupIdx].u.visInstMeta.w + instIdx;
-  let flags = allUniforms[groupIdx].u.params0.z;
-  let offsets = allUniforms[groupIdx].offsets;
+  let globalInstIdx = allGroups[groupIdx].visInstMeta.w + instIdx;
+  let flags = allGroups[groupIdx].visInstMeta.z;
+  let offsets = allGroups[groupIdx].offsets;
   let cmOff = offsets.x;
   let ptOff = offsets.y;
   let reqOff = offsets.z;
@@ -790,16 +787,15 @@ fn cull_scene_phase2_all(
   let model = allInstances[globalInstIdx].model;
   let instInfo = allInstances[globalInstIdx].instInfo;
   let sc = instInfo.x;
-  let cullCamPos = allUniforms[groupIdx].u.cullCamPosAndThresh.xyz;
-  let errorThreshold = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
-  let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
+  let cullCamPos = cam.cullCamPosAndThresh.xyz;
+  let errorThreshold = cam.cullCamPosAndThresh.w;
+  let projScale = cam.camPosAndProjScale.w;
 
   let hotBase = cmOff + cid * 6u;
   let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
   let lodAndGroup = allClustersRaw[hotBase + 5u];
   let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
-  let rawMaxWgX = getVisInstMaxWgX(groupIdx, visSlot);
-  let hasBypass = ((flags & 256u) != 0u) && ((rawMaxWgX & 0x8000u) != 0u);
+  let hasBypass = ((flags & 256u) != 0u) && hasVisInstBypass(groupIdx, visSlot);
   let isUniformScale = instInfo.z > 0.5;
   var lCam = vec3<f32>(0.0);
   if (isUniformScale) {
@@ -885,15 +881,15 @@ fn cull_scene_phase2_all(
     bitcast<f32>(allClustersRaw[coldBase + 3u])
   );
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
-  if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) { return; }
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
   let normalConePacked = allClustersRaw[coldBase + 9u];
   if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos, isUniformScale, lCam)) { return; }
 
-  if (inP1 && ((instInfo.w > 0.5) || !isOccludedByHiZEx(groupIdx, wCullSphere, false))) {
+  if (inP1 && ((instInfo.w > 0.5) || !isOccludedByHiZEx(wCullSphere, false))) {
     return;
   }
   let recordStats = isReady && ((flags & 128u) != 0u);
-  if (isOccludedByHiZEx(groupIdx, wCullSphere, true)) {
+  if (isOccludedByHiZEx(wCullSphere, true)) {
     if (recordStats) { atomicAdd(&allCtrl.groups[groupIdx].occludedCulled, 1u); }
     return;
   }
@@ -907,7 +903,7 @@ fn cull_scene_phase2_all(
     return;
   }
 
-  let curF = allUniforms[groupIdx].u.params0.x;
+  let curF = cam.frameMeta.x;
   if (atomicLoad(&allFeedback[useOff + pageId]) != curF) {
     atomicStore(&allFeedback[useOff + pageId], curF);
   }
@@ -923,10 +919,10 @@ fn cull_scene_phase2_all(
   let vertCountTriCnt = allClustersRaw[coldBase + 13u];
   let vertCnt = vertCountTriCnt & 0xFFFFu;
   let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
-  let maxVis = allUniforms[groupIdx].u.params0.w;
+  let maxVis = cam.frameMeta.w;
   let gi = atomicAdd(&allCtrl.global.totalVisClusters, 1u);
   if (gi < maxVis) {
-    let pageStrideWords = bitcast<u32>(allUniforms[groupIdx].u.aabbMinAndPageStride.w);
+    let pageStrideWords = bitcast<u32>(allGroups[groupIdx].aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
     let hasUvs = (params1.w & 1u) != 0u;
     let h0 = cPagePool[clusterBaseWord + 0u];
@@ -982,21 +978,21 @@ fn cull_shadow_all(
   let localWgX = workWord & 0x7FFFFu;
   let cid = localWgX * 64u + lid.x;
 
-  let params1 = allUniforms[groupIdx].u.params1;
+  let params1 = allGroups[groupIdx].params1;
   let totalClusters = params1.z;
   if (cid >= totalClusters) { return; }
 
   let instIdx = getVisInstIdx(groupIdx, visSlot);
-  let globalInstIdx = allUniforms[groupIdx].u.visInstMeta.w + instIdx;
-  let flags = allUniforms[groupIdx].u.params0.z;
-  let offsets = allUniforms[groupIdx].offsets;
+  let globalInstIdx = allGroups[groupIdx].visInstMeta.w + instIdx;
+  let flags = allGroups[groupIdx].visInstMeta.z;
+  let offsets = allGroups[groupIdx].offsets;
   let cmOff = offsets.x;
   let ptOff = offsets.y;
   let groupBitsWordOff = params1.y;
 
   let sc = allInstances[globalInstIdx].instInfo.x;
-  let errorThreshold = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
-  let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
+  let errorThreshold = cam.cullCamPosAndThresh.w;
+  let projScale = cam.camPosAndProjScale.w;
 
   let hotBase = cmOff + cid * 6u;
   let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
@@ -1004,8 +1000,7 @@ fn cull_shadow_all(
   let ownLod = lodAndGroup & 0xFFu;
   let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
   let shadowStopLod = (params1.w >> 16u) & 31u;
-  let rawMaxWgX = getVisInstMaxWgX(groupIdx, visSlot);
-  let hasBypass = ((flags & 256u) != 0u) && ((rawMaxWgX & 0x8000u) != 0u);
+  let hasBypass = ((flags & 256u) != 0u) && hasVisInstBypass(groupIdx, visSlot);
 
   // Exact orthographic directional shadow projection: screen error = worldErr * maxScale * orthoScale (0 sphere loads!)
   var parentErrPx: f32;
@@ -1044,13 +1039,13 @@ fn cull_shadow_all(
     bitcast<f32>(allClustersRaw[coldBase + 3u])
   );
   let wCullSphere = transformSphereMat(cullSphere, model, sc);
-  if ((flags & 1u) != 0u && !sphereInFrustum(groupIdx, wCullSphere)) { return; }
+  if ((flags & 1u) != 0u && !sphereInFrustum(wCullSphere)) { return; }
 
   let clusterDataOff = allClustersRaw[coldBase + 12u];
   let vertCountTriCnt = allClustersRaw[coldBase + 13u];
   let vertCnt = vertCountTriCnt & 0xFFFFu;
   let triCnt = (vertCountTriCnt >> 16u) & 0x7FFFu;
-  let maxVis = allUniforms[groupIdx].u.params0.w;
+  let maxVis = cam.frameMeta.w;
 
   let b0Cap = maxVis >> 4u;
   let b1Base = b0Cap;
@@ -1076,7 +1071,7 @@ fn cull_shadow_all(
   }
 
   if (visIdx < maxVis) {
-    let pageStrideWords = bitcast<u32>(allUniforms[groupIdx].u.aabbMinAndPageStride.w);
+    let pageStrideWords = bitcast<u32>(allGroups[groupIdx].aabbMinAndPageStride.w);
     let clusterBaseWord = slot * pageStrideWords + clusterDataOff;
     let hasUvs = (params1.w & 1u) != 0u;
     let h0 = cPagePool[clusterBaseWord + 0u];

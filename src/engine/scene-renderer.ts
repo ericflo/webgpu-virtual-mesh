@@ -49,7 +49,9 @@ fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
 `;
 
 const INST_UNIFORM_BYTES = 1088; // 272 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack u16[128], visInstMaxWgX u16[128], curView, curProj)
-const INST_UNIFORM_STRIDE = 1280; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
+const INST_UNIFORM_STRIDE = 1280; // 256-byte aligned slice stride in legacy allInstUniformBuf (debug/fallback only!)
+const COMPACT_CAM_BYTES = 512; // 128 floats: shared per-slice FrameCullCamera (bound as hardware-L0-cached uniform!)
+const COMPACT_GROUP_STRIDE = 384; // 96 u32s (exact 3x 128B cache lines): hot cull fields in Cache Line 0, visInstPack in Lines 1..2!
 const LIGHT_UNIFORM_BYTES = 304; // 76 floats exact (includes sceneParams + extraParams0..2!)
 const LIGHT_UNIFORM_STRIDE = 512; // 256-byte aligned stride in coalesced frameLightVolBuf!
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
@@ -96,27 +98,33 @@ interface SceneAssetGroup {
   groupReqByteSize: number;
   pageUseWordOffset: number;
   pageUseByteSize: number;
-  // Main camera culling & rendering buffers (views into coalesced allInstUniformBuf!)
+  // Main camera culling & rendering buffers (views into legacy allInstUniformBuf + compact allCompactCullBuf!)
   mainUniformOffset: number;
   mainUniformF32: Float32Array;
   mainUniformU32: Uint32Array;
   mainVisInstU16: Uint16Array;
   mainVisWgU16: Uint16Array;
+  compactMainU32: Uint32Array;
+  compactMainVisInstU16: Uint16Array;
   mainUseCompact: boolean;
-  // Shadow map culling & rendering buffers (views into coalesced allInstUniformBuf!)
+  // Shadow map culling & rendering buffers (views into legacy allInstUniformBuf + compact allCompactCullBuf!)
   shadowUniformOffset: number;
   shadowUniformF32: Float32Array;
   shadowUniformU32: Uint32Array;
   shadowVisInstU16: Uint16Array;
   shadowVisWgU16: Uint16Array;
+  compactShadU32: Uint32Array;
+  compactShadVisInstU16: Uint16Array;
   shadowUseCompact: boolean;
   shadowVisibleBuf: GPUBuffer;
-  // GPU lookahead prefetch uniform slice (3rd slice in coalesced allInstUniformBuf!)
+  // GPU lookahead prefetch uniform slice (3rd slice in legacy allInstUniformBuf + compact allCompactCullBuf!)
   lookaheadUniformOffset: number;
   lookaheadUniformF32: Float32Array;
   lookaheadUniformU32: Uint32Array;
   lookaheadVisInstU16: Uint16Array;
   lookaheadVisWgU16: Uint16Array;
+  compactLookU32: Uint32Array;
+  compactLookVisInstU16: Uint16Array;
   lookaheadUseCompact: boolean;
   // Per-instance world bounding spheres + exact conservative parent-sphere radii & LOD prefix cutoffs
   instanceCpuData: Float32Array<ArrayBuffer>;
@@ -529,6 +537,15 @@ export class VirtualMeshSceneRenderer {
   private visSortEntries: Array<{ g: SceneAssetGroup; minD: number; inFrustum: boolean }> = [];
   private allInstUniformBuf: GPUBuffer | null = null;
   private allInstUniformArr: ArrayBuffer | null = null;
+  private allCompactCullBuf: GPUBuffer | null = null;
+  private allCompactCullArr: ArrayBuffer | null = null;
+  private compactSliceBytes = 0;
+  private compactMainCamF32: Float32Array | null = null;
+  private compactMainCamU32: Uint32Array | null = null;
+  private compactShadCamF32: Float32Array | null = null;
+  private compactShadCamU32: Uint32Array | null = null;
+  private compactLookCamF32: Float32Array | null = null;
+  private compactLookCamU32: Uint32Array | null = null;
   private allMainCtrlBuf: GPUBuffer | null = null;
   private allShadowCtrlBuf: GPUBuffer | null = null;
   private sceneAllInstancesBuf: GPUBuffer | null = null;
@@ -966,6 +983,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
         { binding: 5, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
         { binding: 10, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
       ],
     });
@@ -982,6 +1000,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 6, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 7, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 8, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'read-only-storage' } },
+        { binding: 9, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
       ],
     });
 
@@ -1717,6 +1736,27 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.allInstUniformArr = allInstUniformArr;
     this.allInstUniformBuf = allInstUniformBuf;
 
+    // Compact shared-camera cull buffer: 512B FrameCullCamera + N*352B CompactGroupCullSlot (3.6x smaller upload & L1-resident!)
+    const compactSliceBytes = Math.max(
+      1024,
+      ((COMPACT_CAM_BYTES + numGroups * COMPACT_GROUP_STRIDE + 255) & ~255)
+    );
+    const allCompactCullArr = new ArrayBuffer(compactSliceBytes * 3);
+    const allCompactCullBuf = this.device.createBuffer({
+      label: 'vgm-scene-compact-cull',
+      size: compactSliceBytes * 3,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.compactSliceBytes = compactSliceBytes;
+    this.allCompactCullArr = allCompactCullArr;
+    this.allCompactCullBuf = allCompactCullBuf;
+    this.compactMainCamF32 = new Float32Array(allCompactCullArr, 0, COMPACT_CAM_BYTES / 4);
+    this.compactMainCamU32 = new Uint32Array(allCompactCullArr, 0, COMPACT_CAM_BYTES / 4);
+    this.compactShadCamF32 = new Float32Array(allCompactCullArr, compactSliceBytes, COMPACT_CAM_BYTES / 4);
+    this.compactShadCamU32 = new Uint32Array(allCompactCullArr, compactSliceBytes, COMPACT_CAM_BYTES / 4);
+    this.compactLookCamF32 = new Float32Array(allCompactCullArr, compactSliceBytes * 2, COMPACT_CAM_BYTES / 4);
+    this.compactLookCamU32 = new Uint32Array(allCompactCullArr, compactSliceBytes * 2, COMPACT_CAM_BYTES / 4);
+
     let totalSceneInstances = 0;
     const groupInstOffsets: number[] = [];
     const align64 = (w: number) => (w + 63) & ~63;
@@ -2074,6 +2114,19 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const lookaheadVisInstU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 448, 128);
         const lookaheadVisWgU16 = new Uint16Array(allInstUniformArr, lookaheadUniformOffset + 704, 128);
 
+        const compactMainOff = COMPACT_CAM_BYTES + groupIndex * COMPACT_GROUP_STRIDE;
+        const compactShadOff = compactSliceBytes + COMPACT_CAM_BYTES + groupIndex * COMPACT_GROUP_STRIDE;
+        const compactLookOff = compactSliceBytes * 2 + COMPACT_CAM_BYTES + groupIndex * COMPACT_GROUP_STRIDE;
+        const compactMainF32 = new Float32Array(allCompactCullArr, compactMainOff, COMPACT_GROUP_STRIDE / 4);
+        const compactMainU32 = new Uint32Array(allCompactCullArr, compactMainOff, COMPACT_GROUP_STRIDE / 4);
+        const compactMainVisInstU16 = new Uint16Array(allCompactCullArr, compactMainOff + 128, 128);
+        const compactShadF32 = new Float32Array(allCompactCullArr, compactShadOff, COMPACT_GROUP_STRIDE / 4);
+        const compactShadU32 = new Uint32Array(allCompactCullArr, compactShadOff, COMPACT_GROUP_STRIDE / 4);
+        const compactShadVisInstU16 = new Uint16Array(allCompactCullArr, compactShadOff + 128, 128);
+        const compactLookF32 = new Float32Array(allCompactCullArr, compactLookOff, COMPACT_GROUP_STRIDE / 4);
+        const compactLookU32 = new Uint32Array(allCompactCullArr, compactLookOff, COMPACT_GROUP_STRIDE / 4);
+        const compactLookVisInstU16 = new Uint16Array(allCompactCullArr, compactLookOff + 128, 128);
+
         // Stamp immutable unified-buffer word offsets at byte +1088 (SceneInstUniformSlot.offsets)
         // AND immutable per-asset metadata/material uniform constants ONCE at load time across all
         // 3 slices so fillInstUniforms / fillLookaheadUniforms never rewrite static fields per frame!
@@ -2094,6 +2147,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           fSlice[53] = meta.header.aabbExtent[1];
           fSlice[54] = meta.header.aabbExtent[2];
           uSlice[55] = meta.header.totalClusters;
+          if (isShadowSlice && groupIndex === 0) {
+            // Static bucket capacity read by vs_scene_depth via shadowDepthAllBG (zero per-frame legacy shadow upload!)
+            uSlice[59] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
+          }
           uSlice[60] = list.length;
           uSlice[61] = pool.groupBitsWordOffset;
           uSlice[62] = meta.header.totalClusters;
@@ -2113,9 +2170,31 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           offU32[2] = groupReqWordOffset;
           offU32[3] = pageUseWordOffset;
         };
+        const initCompactStaticSlice = (cf: Float32Array, cu: Uint32Array, isLookaheadSlice: boolean) => {
+          cu[0] = list.length;
+          cu[1] = pool.groupBitsWordOffset;
+          cu[2] = meta.header.totalClusters;
+          cu[3] = isLookaheadSlice ? 0 : baseMatFlags;
+          cu[4] = clusterMetaWordOffset;
+          cu[5] = pageTableWordOffset;
+          cu[6] = groupReqWordOffset;
+          cu[7] = pageUseWordOffset;
+          cu[11] = globalInstOffset;
+          cf[16] = meta.header.aabbMin[0];
+          cf[17] = meta.header.aabbMin[1];
+          cf[18] = meta.header.aabbMin[2];
+          cu[19] = pool.pageStrideWords;
+          cf[20] = meta.header.aabbExtent[0];
+          cf[21] = meta.header.aabbExtent[1];
+          cf[22] = meta.header.aabbExtent[2];
+          cu[23] = meta.header.totalClusters;
+        };
         initStaticUniformSlice(mainUniformF32, mainUniformU32, mainUniformOffset, false, false);
         initStaticUniformSlice(shadowUniformF32, shadowUniformU32, shadowUniformOffset, true, false);
         initStaticUniformSlice(lookaheadUniformF32, lookaheadUniformU32, lookaheadUniformOffset, false, true);
+        initCompactStaticSlice(compactMainF32, compactMainU32, false);
+        initCompactStaticSlice(compactShadF32, compactShadU32, false);
+        initCompactStaticSlice(compactLookF32, compactLookU32, true);
 
         const shadowVisibleBuf = this.device.createBuffer({
           label: `vgm-scene-vis-shad-${spec.id}`,
@@ -2151,12 +2230,16 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           mainUniformU32,
           mainVisInstU16,
           mainVisWgU16,
+          compactMainU32,
+          compactMainVisInstU16,
           mainUseCompact: false,
           shadowUniformOffset,
           shadowUniformF32,
           shadowUniformU32,
           shadowVisInstU16,
           shadowVisWgU16,
+          compactShadU32,
+          compactShadVisInstU16,
           shadowUseCompact: false,
           shadowVisibleBuf,
           lookaheadUniformOffset,
@@ -2164,6 +2247,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           lookaheadUniformU32,
           lookaheadVisInstU16,
           lookaheadVisWgU16,
+          compactLookU32,
+          compactLookVisInstU16,
           lookaheadUseCompact: false,
           instanceCpuData: instF32,
           localCenter: [lcx, lcy, lcz],
@@ -2207,6 +2292,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     this.device.queue.writeBuffer(this.sceneAllClusterMetaBuf!, 0, allClusterMetaU32);
     this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, 0, allInstCpuF32);
+    // Upload static legacy shadowDepthAllBG bucket capacity (params0.w = MAX_GLOBAL_SHADOW_VIS_CLUSTERS) ONCE at load!
+    this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, allInstUniformArr);
     this.groups = loadedGroups;
     this.groupByAssetId.clear();
     for (const g of loadedGroups) {
@@ -2369,6 +2456,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (
       this.groups.length === 0 ||
       !this.allInstUniformBuf ||
+      !this.allCompactCullBuf ||
       !this.sceneAllInstancesBuf ||
       !this.sceneAllClusterMetaBuf ||
       !this.sceneAllPageTableBuf ||
@@ -2396,13 +2484,16 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       return;
     }
     const sliceBytes = this.groups.length * INST_UNIFORM_STRIDE;
+    const cSlice = this.compactSliceBytes;
+    const cGroupBytes = cSlice - COMPACT_CAM_BYTES;
     this.mainResetAllBG = this.device.createBindGroup({
       label: 'vgm-scene-reset-all-main-bg',
       layout: this.resetAllBGL,
       entries: [
-        { binding: 0, resource: { buffer: this.allInstUniformBuf, offset: 0, size: sliceBytes } },
+        { binding: 0, resource: { buffer: this.allCompactCullBuf, offset: COMPACT_CAM_BYTES, size: cGroupBytes } },
         { binding: 3, resource: { buffer: this.sceneAllInstancesBuf } },
         { binding: 5, resource: { buffer: this.allMainCtrlBuf } },
+        { binding: 9, resource: { buffer: this.allCompactCullBuf, offset: 0, size: COMPACT_CAM_BYTES } },
         { binding: 10, resource: { buffer: this.sceneInstMvpBuf } },
       ],
     });
@@ -2410,9 +2501,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       label: 'vgm-scene-reset-all-shad-bg',
       layout: this.resetAllBGL,
       entries: [
-        { binding: 0, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes, size: sliceBytes } },
+        { binding: 0, resource: { buffer: this.allCompactCullBuf, offset: cSlice + COMPACT_CAM_BYTES, size: cGroupBytes } },
         { binding: 3, resource: { buffer: this.sceneAllInstancesBuf } },
         { binding: 5, resource: { buffer: this.allShadowCtrlBuf } },
+        { binding: 9, resource: { buffer: this.allCompactCullBuf, offset: cSlice, size: COMPACT_CAM_BYTES } },
         { binding: 10, resource: { buffer: this.sceneShadowInstMvpBuf } },
       ],
     });
@@ -2432,7 +2524,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
                 size: CULL_WORK_CHUNK_BYTES,
               },
             },
-            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: 0, size: sliceBytes } },
+            { binding: 1, resource: { buffer: this.allCompactCullBuf, offset: COMPACT_CAM_BYTES, size: cGroupBytes } },
             { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
             { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
             { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
@@ -2440,6 +2532,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             { binding: 6, resource: { buffer: this.allMainCtrlBuf } },
             { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
             { binding: 8, resource: { buffer: pagePoolBuffer } },
+            { binding: 9, resource: { buffer: this.allCompactCullBuf, offset: 0, size: COMPACT_CAM_BYTES } },
           ],
         })
       );
@@ -2459,7 +2552,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
                 size: CULL_WORK_CHUNK_BYTES,
               },
             },
-            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes * 2, size: sliceBytes } },
+            { binding: 1, resource: { buffer: this.allCompactCullBuf, offset: cSlice * 2 + COMPACT_CAM_BYTES, size: cGroupBytes } },
             { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
             { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
             { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
@@ -2467,6 +2560,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             { binding: 6, resource: { buffer: this.allMainCtrlBuf } },
             { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
             { binding: 8, resource: { buffer: pagePoolBuffer } },
+            { binding: 9, resource: { buffer: this.allCompactCullBuf, offset: cSlice * 2, size: COMPACT_CAM_BYTES } },
           ],
         })
       );
@@ -2486,7 +2580,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
                 size: CULL_WORK_CHUNK_BYTES,
               },
             },
-            { binding: 1, resource: { buffer: this.allInstUniformBuf, offset: sliceBytes, size: sliceBytes } },
+            { binding: 1, resource: { buffer: this.allCompactCullBuf, offset: cSlice + COMPACT_CAM_BYTES, size: cGroupBytes } },
             { binding: 2, resource: { buffer: this.sceneAllClusterMetaBuf } },
             { binding: 3, resource: { buffer: this.sceneAllPageTableBuf } },
             { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
@@ -2494,6 +2588,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             { binding: 6, resource: { buffer: this.allShadowCtrlBuf } },
             { binding: 7, resource: { buffer: this.sceneAllFeedbackBuf } },
             { binding: 8, resource: { buffer: pagePoolBuffer } },
+            { binding: 9, resource: { buffer: this.allCompactCullBuf, offset: cSlice, size: COMPACT_CAM_BYTES } },
           ],
         })
       );
@@ -3277,9 +3372,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     frameIndex: number,
     stampLru: boolean
   ): boolean {
-    const f = g.lookaheadUniformF32;
-    const u32 = g.lookaheadUniformU32;
-    const visU16 = g.lookaheadVisInstU16;
+    const cu32 = g.compactLookU32;
+    const visU16 = g.compactLookVisInstU16;
     const visWgU16 = g.lookaheadVisWgU16;
 
     const lx = lookPos[0], ly = lookPos[1], lz = lookPos[2];
@@ -3355,24 +3449,34 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (visCount === 0 || maxWgX === 0) {
+      cu32[8] = 0;
+      cu32[9] = 1;
       g.lookaheadUseCompact = false;
       outVisCounts[gi] = 0;
       outMaxWgX[gi] = 0;
       return false;
     }
     g.lookaheadUseCompact = useCompact === 1;
+    cu32[8] = visCount;
+    cu32[9] = useCompact;
+    cu32[10] = stampLru ? 32 : 0;
 
-    f[40] = lx; f[41] = ly; f[42] = lz; f[43] = projScale;
-    f[44] = lx; f[45] = ly; f[46] = lz; f[47] = effThreshPx;
-    u32[56] = frameIndex;
-    u32[57] = 0;
-    u32[58] = stampLru ? 32 : 0;
-    u32[59] = MAX_GLOBAL_VIS_CLUSTERS;
-    f[68] = prioScale;
-    f[70] = maxLookaheadPrio;
-    u32[108] = visCount;
-    u32[109] = useCompact;
-    u32[110] = fullWgX;
+    // Populate legacy lookahead uniform slot ONLY when falling back to per-group compute!
+    if (useCompact === 0) {
+      const f = g.lookaheadUniformF32;
+      const u32 = g.lookaheadUniformU32;
+      f[40] = lx; f[41] = ly; f[42] = lz; f[43] = projScale;
+      f[44] = lx; f[45] = ly; f[46] = lz; f[47] = effThreshPx;
+      u32[56] = frameIndex;
+      u32[57] = 0;
+      u32[58] = stampLru ? 32 : 0;
+      u32[59] = MAX_GLOBAL_VIS_CLUSTERS;
+      f[68] = prioScale;
+      f[70] = maxLookaheadPrio;
+      u32[108] = visCount;
+      u32[109] = useCompact;
+      u32[110] = fullWgX;
+    }
     outVisCounts[gi] = visCount;
     outMaxWgX[gi] = maxWgX;
     return true;
@@ -3598,14 +3702,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     nearPlane: number,
     targets: ScreenTargets,
     useHiZ: boolean,
+    writeLegacy: boolean,
     hizViewMat: Mat4 = this.prevViewMat,
     hizProjMat: Mat4 = this.prevProjMat,
     curViewMat: Mat4 = hizViewMat,
     curProjMat: Mat4 = hizProjMat
-  ): void {
-    const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
-    const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
-    const visU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
+  ): boolean {
+    const cu32 = isShadow ? g.compactShadU32 : g.compactMainU32;
+    const visU16 = isShadow ? g.compactShadVisInstU16 : g.compactMainVisInstU16;
     const visWgU16 = isShadow ? g.shadowVisWgU16 : g.mainVisWgU16;
 
     // 1. Run CPU frustum visibility FIRST (zero matrix copies or uniform writes for off-screen groups!).
@@ -3674,13 +3778,18 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       }
       if (visCount === 0) {
         // Completely outside frustum: reset_scene_all only inspects visInstMeta.x == 0u!
-        u32[108] = 0;
-        u32[109] = 1;
+        cu32[8] = 0;
+        cu32[9] = 1;
+        if (writeLegacy) {
+          const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+          u32[108] = 0;
+          u32[109] = 1;
+        }
         if (!isShadow) g.mainUseCompact = true;
         else g.shadowUseCompact = true;
         outVisCounts[gi] = 0;
         outMaxWgX[gi] = 0;
-        return;
+        return false;
       }
     }
 
@@ -3794,44 +3903,78 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           visWgU16[j + 1] = wKey;
         }
       }
-    }
 
-    // 3. Write dynamic per-frame uniforms only for visible groups (static metadata pre-stamped at load!).
-    f.set(viewProj, 0);
-    f.set(frustumPlanes, 16);
-    f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
-    f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
-
-    u32[56] = frameIndex;
-    u32[57] = visMode;
-    u32[58] = flags | (activeHasBypass ? 256 : 0);
-    u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
-    if (isShadow) {
-      u32[63] = (u32[63] & 0xffff) | ((shadowStopLod & 31) << 16);
-    }
-    f[70] = nearPlane;
-
-    if (!isShadow) {
-      if (useHiZ || (flags & 32) !== 0) {
-        f.set(hizViewMat, 72);
-        f.set(hizProjMat, 88);
-        f.set(curViewMat, 240);
-        f.set(curProjMat, 256);
+      // Pack 128-bit per-slot bypassMask ONLY when activeHasBypass (16B vs 256B visInstMaxWgX!)
+      if (activeHasBypass) {
+        let bm0 = 0, bm1 = 0, bm2 = 0, bm3 = 0;
+        for (let s = 0; s < visCount; s++) {
+          if ((visWgU16[s] & 0x8000) !== 0) {
+            if (s < 32) bm0 |= 1 << s;
+            else if (s < 64) bm1 |= 1 << (s - 32);
+            else if (s < 96) bm2 |= 1 << (s - 64);
+            else bm3 |= 1 << (s - 96);
+          }
+        }
+        cu32[12] = bm0 >>> 0;
+        cu32[13] = bm1 >>> 0;
+        cu32[14] = bm2 >>> 0;
+        cu32[15] = bm3 >>> 0;
       }
-      u32[104] = targets.hizW0;
-      u32[105] = targets.hizH0;
-      u32[106] = Math.max(0, targets.hizMipCount - 1);
-      u32[107] = useHiZ ? 1 : 0;
-      g.mainUseCompact = useCompact === 1;
-    } else {
-      g.shadowUseCompact = useCompact === 1;
     }
 
-    u32[108] = visCount;
-    u32[109] = useCompact;
-    u32[110] = effectiveFullWgX;
+    // 3. Write compact per-group dynamic header (ZERO camera/frustum/Hi-Z matrix copies per group!)
+    if (isShadow) {
+      cu32[3] = (cu32[3] & 0xffff) | ((shadowStopLod & 31) << 16);
+      g.shadowUseCompact = useCompact === 1;
+    } else {
+      g.mainUseCompact = useCompact === 1;
+    }
+    cu32[8] = visCount;
+    cu32[9] = useCompact;
+    cu32[10] = flags | (activeHasBypass ? 256 : 0);
     outVisCounts[gi] = visCount;
     outMaxWgX[gi] = maxWgX;
+
+    // 4. Populate legacy 1280B per-group uniform slot ONLY for X-Ray debug modes, Hi-Z warmup, or >128-inst fallback!
+    const needLeg = writeLegacy || useCompact === 0;
+    if (needLeg) {
+      const f = isShadow ? g.shadowUniformF32 : g.mainUniformF32;
+      const u32 = isShadow ? g.shadowUniformU32 : g.mainUniformU32;
+      f.set(viewProj, 0);
+      f.set(frustumPlanes, 16);
+      f[40] = renderEye[0]; f[41] = renderEye[1]; f[42] = renderEye[2]; f[43] = projScale;
+      f[44] = cullEye[0];   f[45] = cullEye[1];   f[46] = cullEye[2];   f[47] = errorThreshPx;
+
+      u32[56] = frameIndex;
+      u32[57] = visMode;
+      u32[58] = flags | (activeHasBypass ? 256 : 0);
+      u32[59] = isShadow ? g.maxVisible : MAX_GLOBAL_VIS_CLUSTERS;
+      if (isShadow) {
+        u32[63] = (u32[63] & 0xffff) | ((shadowStopLod & 31) << 16);
+      }
+      f[70] = nearPlane;
+
+      if (!isShadow) {
+        if (useHiZ || (flags & 32) !== 0) {
+          f.set(hizViewMat, 72);
+          f.set(hizProjMat, 88);
+          f.set(curViewMat, 240);
+          f.set(curProjMat, 256);
+        }
+        u32[104] = targets.hizW0;
+        u32[105] = targets.hizH0;
+        u32[106] = Math.max(0, targets.hizMipCount - 1);
+        u32[107] = useHiZ ? 1 : 0;
+      }
+      if (useCompact === 1) {
+        const legVisU16 = isShadow ? g.shadowVisInstU16 : g.mainVisInstU16;
+        legVisU16.set(visU16.subarray(0, visCount), 0);
+      }
+      u32[108] = visCount;
+      u32[109] = useCompact;
+      u32[110] = effectiveFullWgX;
+    }
+    return needLeg;
   }
 
   renderFrame(
@@ -4211,51 +4354,129 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Strictly below on-screen GPU request priority (~baseErr * 1024) so visible frames always win!
       const maxLookPrio = Math.max(16, Math.min(768, Math.floor(baseLookErr * 512)));
       const stampLookLru = !arenaAtCap;
+
+      // Write shared 512B FrameCullCamera headers ONCE per slice (eliminates N*480B duplicated matrix copies!)
+      const needLegacyMainInit =
+        settings.visMode !== 0 ||
+        !this.visResolveAllBG ||
+        (waitingHizWarmup && settings.enableOcclusionCulling && willReadFeedback && !settings.freezeLodCamera);
+      let needLegacyMainUpload = needLegacyMainInit;
+      let needLegacyShadUpload = false;
+      let needLegacyLookUpload = false;
+
+      if (this.compactMainCamF32 && this.compactMainCamU32) {
+        const cf = this.compactMainCamF32;
+        const cu = this.compactMainCamU32;
+        cf.set(camera.viewProjMatrix, 0);
+        cf.set(cullPlanes, 16);
+        cf[40] = camera.eyePos[0]; cf[41] = camera.eyePos[1]; cf[42] = camera.eyePos[2]; cf[43] = projScale;
+        cf[44] = cullEye[0];       cf[45] = cullEye[1];       cf[46] = cullEye[2];       cf[47] = settings.errorThresholdPx;
+        if (useHiZ || (cullFlags & 32) !== 0) {
+          cf.set(useHiZ ? this.prevViewMat : camera.viewMatrix, 48);
+          cf.set(useHiZ ? this.prevProjMat : camera.projMatrix, 64);
+          cf.set(camera.viewMatrix, 80);
+          cf.set(camera.projMatrix, 96);
+        }
+        cu[112] = targets.hizW0;
+        cu[113] = targets.hizH0;
+        cu[114] = Math.max(0, targets.hizMipCount - 1);
+        cu[115] = useHiZ ? 1 : 0;
+        cu[116] = this.frameIndex;
+        cu[117] = settings.visMode;
+        cu[118] = cullFlags;
+        cu[119] = MAX_GLOBAL_VIS_CLUSTERS;
+        cf[120] = 0;
+        cf[121] = 0;
+        cf[122] = camera.near;
+        cf[123] = 0;
+      }
+      if (shouldUpdateShadow && this.compactShadCamF32 && this.compactShadCamU32) {
+        const cf = this.compactShadCamF32;
+        const cu = this.compactShadCamU32;
+        cf.set(activeShadowVP, 0);
+        cf.set(this.shadowPlanes, 16);
+        cf[40] = shadowEye[0]; cf[41] = shadowEye[1]; cf[42] = shadowEye[2]; cf[43] = shadowProjScale;
+        cf[44] = shadowEye[0]; cf[45] = shadowEye[1]; cf[46] = shadowEye[2]; cf[47] = 5.0;
+        cu[112] = 0; cu[113] = 0; cu[114] = 0; cu[115] = 0;
+        cu[116] = this.frameIndex;
+        cu[117] = 0;
+        cu[118] = 1;
+        cu[119] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
+        cf[120] = 0;
+        cf[121] = 1.0;
+        cf[122] = camera.near;
+        cf[123] = 0;
+      }
+      if (runLookahead && this.compactLookCamF32 && this.compactLookCamU32) {
+        const cf = this.compactLookCamF32;
+        const cu = this.compactLookCamU32;
+        cf[40] = this.lookaheadPos[0]; cf[41] = this.lookaheadPos[1]; cf[42] = this.lookaheadPos[2]; cf[43] = projScale;
+        cf[44] = this.lookaheadPos[0]; cf[45] = this.lookaheadPos[1]; cf[46] = this.lookaheadPos[2]; cf[47] = effLookThresh;
+        cu[116] = this.frameIndex;
+        cu[117] = 0;
+        cu[118] = stampLookLru ? 32 : 0;
+        cu[119] = MAX_GLOBAL_VIS_CLUSTERS;
+        cf[120] = this.lookaheadPrioScale;
+        cf[121] = 0;
+        cf[122] = maxLookPrio;
+        cf[123] = 0;
+      }
+
       for (let gi = 0; gi < numGroups; gi++) {
         const g = this.groups[gi];
-        this.fillInstUniforms(
-          g,
-          gi,
-          mainVisCounts,
-          mainMaxWgX,
-          false,
-          camera.viewProjMatrix,
-          cullPlanes,
-          camera.eyePos,
-          cullEye,
-          projScale,
-          settings.errorThresholdPx,
-          this.frameIndex,
-          settings.visMode,
-          cullFlags,
-          camera.near,
-          targets,
-          useHiZ,
-          useHiZ ? this.prevViewMat : camera.viewMatrix,
-          useHiZ ? this.prevProjMat : camera.projMatrix,
-          camera.viewMatrix,
-          camera.projMatrix
-        );
-        if (shouldUpdateShadow) {
+        if (
           this.fillInstUniforms(
             g,
             gi,
-            shadVisCounts,
-            shadMaxWgX,
-            true,
-            activeShadowVP,
-            this.shadowPlanes,
-            shadowEye,
-            shadowEye,
-            shadowProjScale,
-            5.0,
+            mainVisCounts,
+            mainMaxWgX,
+            false,
+            camera.viewProjMatrix,
+            cullPlanes,
+            camera.eyePos,
+            cullEye,
+            projScale,
+            settings.errorThresholdPx,
             this.frameIndex,
-            0,
-            1,
+            settings.visMode,
+            cullFlags,
             camera.near,
             targets,
-            false
-          );
+            useHiZ,
+            needLegacyMainInit,
+            useHiZ ? this.prevViewMat : camera.viewMatrix,
+            useHiZ ? this.prevProjMat : camera.projMatrix,
+            camera.viewMatrix,
+            camera.projMatrix
+          )
+        ) {
+          needLegacyMainUpload = true;
+        }
+        if (shouldUpdateShadow) {
+          if (
+            this.fillInstUniforms(
+              g,
+              gi,
+              shadVisCounts,
+              shadMaxWgX,
+              true,
+              activeShadowVP,
+              this.shadowPlanes,
+              shadowEye,
+              shadowEye,
+              shadowProjScale,
+              5.0,
+              this.frameIndex,
+              0,
+              1,
+              camera.near,
+              targets,
+              false,
+              false
+            )
+          ) {
+            needLegacyShadUpload = true;
+          }
         }
         if (runLookahead) {
           if (
@@ -4275,6 +4496,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             )
           ) {
             anyLookaheadVis = true;
+            if (!g.lookaheadUseCompact) needLegacyLookUpload = true;
           }
         }
       }
@@ -4310,12 +4532,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (allCompactFit) {
           useUnifiedShadow = true;
-          this.groups[0].shadowUniformU32[59] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
-          for (let gi = 1; gi < numGroups; gi++) {
-            if (shadVisCounts[gi] > 0) {
-              this.groups[gi].shadowUniformU32[59] = MAX_GLOBAL_SHADOW_VIS_CLUSTERS;
-            }
-          }
           if (totalShadWgs > 0 && this.cullWorkBuf) {
             uploadedBytes += totalShadWgs * 4;
             this.device.queue.writeBuffer(
@@ -4328,12 +4544,69 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
         } else {
           totalShadWgs = 0;
+          // Mirror visible shadow groups into legacy allInstUniformBuf only if shadow workgroups overflowed!
+          needLegacyShadUpload = true;
+          for (let gi = 0; gi < numGroups; gi++) {
+            const g = this.groups[gi];
+            const svc = shadVisCounts[gi];
+            if (svc === 0) continue;
+            const f = g.shadowUniformF32;
+            const u32 = g.shadowUniformU32;
+            f.set(activeShadowVP, 0);
+            f.set(this.shadowPlanes, 16);
+            f[40] = shadowEye[0]; f[41] = shadowEye[1]; f[42] = shadowEye[2]; f[43] = shadowProjScale;
+            f[44] = shadowEye[0]; f[45] = shadowEye[1]; f[46] = shadowEye[2]; f[47] = 5.0;
+            u32[56] = this.frameIndex;
+            u32[57] = 0;
+            u32[58] = g.compactShadU32[10];
+            u32[59] = g.maxVisible;
+            u32[63] = g.compactShadU32[3];
+            f[70] = camera.near;
+            if (g.shadowUseCompact) {
+              g.shadowVisInstU16.set(g.compactShadVisInstU16.subarray(0, svc), 0);
+            }
+            u32[108] = svc;
+            u32[109] = g.shadowUseCompact ? 1 : 0;
+            u32[110] = shadMaxWgX[gi];
+          }
         }
       }
-      const instUploadBytes = numGroups * (shouldUpdateShadow ? 2 : 1) * INST_UNIFORM_STRIDE;
-      uploadedBytes += instUploadBytes;
-      this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instUploadBytes);
+      // Upload ultra-compact 352B/group cull table (~3.6x fewer bytes than 1280B legacy slots!)
+      const compactUploadBytes = (shouldUpdateShadow ? 2 : 1) * this.compactSliceBytes;
+      uploadedBytes += compactUploadBytes;
+      this.device.queue.writeBuffer(this.allCompactCullBuf!, 0, this.allCompactCullArr!, 0, compactUploadBytes);
       if (runLookahead && anyLookaheadVis) {
+        const cLookOff = this.compactSliceBytes * 2;
+        uploadedBytes += this.compactSliceBytes;
+        this.device.queue.writeBuffer(
+          this.allCompactCullBuf!,
+          cLookOff,
+          this.allCompactCullArr!,
+          cLookOff,
+          this.compactSliceBytes
+        );
+      }
+      // Upload legacy 1280B/group uniform buffer ONLY when X-Ray debug mode or fallback per-group paths are active!
+      if (needLegacyMainUpload || needLegacyShadUpload) {
+        const instSliceBytes = numGroups * INST_UNIFORM_STRIDE;
+        if (needLegacyMainUpload && needLegacyShadUpload) {
+          uploadedBytes += instSliceBytes * 2;
+          this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instSliceBytes * 2);
+        } else if (needLegacyMainUpload) {
+          uploadedBytes += instSliceBytes;
+          this.device.queue.writeBuffer(this.allInstUniformBuf!, 0, this.allInstUniformArr!, 0, instSliceBytes);
+        } else {
+          uploadedBytes += instSliceBytes;
+          this.device.queue.writeBuffer(
+            this.allInstUniformBuf!,
+            instSliceBytes,
+            this.allInstUniformArr!,
+            instSliceBytes,
+            instSliceBytes
+          );
+        }
+      }
+      if (runLookahead && anyLookaheadVis && needLegacyLookUpload) {
         const lookSliceOff = numGroups * 2 * INST_UNIFORM_STRIDE;
         const lookSliceBytes = numGroups * INST_UNIFORM_STRIDE;
         uploadedBytes += lookSliceBytes;
@@ -4367,8 +4640,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const sp = g.instanceWorldSpheres;
         let minD = 1e9;
         if (g.mainUseCompact) {
-          // visInstU16 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
-          const o = g.mainVisInstU16[0] * 4;
+          // compactMainVisInstU16 is already sorted front-to-back in fillInstUniforms -> index 0 is exact nearest instance!
+          const o = g.compactMainVisInstU16[0] * 4;
           const dx = sp[o] - eyeX, dy = sp[o + 1] - eyeY, dz = sp[o + 2] - eyeZ;
           minD = Math.sqrt(dx * dx + dy * dy + dz * dz) - sp[o + 3];
         } else {
@@ -4442,6 +4715,25 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           groupWgs += visWg[s] & 0x7fff;
         }
         if (totalMainWgs + groupWgs > MAX_MAIN_CULL_WGS) {
+          if (!needLegacyMainUpload) {
+            // Rare >65K-workgroup overflow: mirror this compact group into legacy allInstUniformBuf so cullPipeline works!
+            this.fillInstUniforms(
+              g, gi, mainVisCounts, mainMaxWgX, false,
+              camera.viewProjMatrix, cullPlanes, camera.eyePos, cullEye, projScale,
+              settings.errorThresholdPx, this.frameIndex, settings.visMode, cullFlags,
+              camera.near, targets, useHiZ, true,
+              useHiZ ? this.prevViewMat : camera.viewMatrix,
+              useHiZ ? this.prevProjMat : camera.projMatrix,
+              camera.viewMatrix, camera.projMatrix
+            );
+            this.device.queue.writeBuffer(
+              this.allInstUniformBuf!,
+              g.mainUniformOffset,
+              this.allInstUniformArr!,
+              g.mainUniformOffset,
+              INST_UNIFORM_STRIDE
+            );
+          }
           mainFallbackGroups.push(g);
           continue;
         }
@@ -4479,6 +4771,29 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             groupWgs += visWg[s] & 0x7fff;
           }
           if (totalLookWgs + groupWgs > MAX_LOOK_CULL_WGS) {
+            if (!needLegacyLookUpload) {
+              const lf = g.lookaheadUniformF32;
+              const lu = g.lookaheadUniformU32;
+              lf[40] = this.lookaheadPos[0]; lf[41] = this.lookaheadPos[1]; lf[42] = this.lookaheadPos[2]; lf[43] = projScale;
+              lf[44] = this.lookaheadPos[0]; lf[45] = this.lookaheadPos[1]; lf[46] = this.lookaheadPos[2]; lf[47] = effLookThresh;
+              lu[56] = this.frameIndex;
+              lu[57] = 0;
+              lu[58] = stampLookLru ? 32 : 0;
+              lu[59] = MAX_GLOBAL_VIS_CLUSTERS;
+              lf[68] = this.lookaheadPrioScale;
+              lf[70] = maxLookPrio;
+              g.lookaheadVisInstU16.set(g.compactLookVisInstU16.subarray(0, lvc), 0);
+              lu[108] = lvc;
+              lu[109] = 1;
+              lu[110] = lwg;
+              this.device.queue.writeBuffer(
+                this.allInstUniformBuf!,
+                g.lookaheadUniformOffset,
+                this.allInstUniformArr!,
+                g.lookaheadUniformOffset,
+                INST_UNIFORM_STRIDE
+              );
+            }
             lookFallbackGroups.push(g);
             continue;
           }
@@ -5324,6 +5639,16 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.allInstUniformBuf?.destroy();
     this.allInstUniformBuf = null;
     this.allInstUniformArr = null;
+    this.allCompactCullBuf?.destroy();
+    this.allCompactCullBuf = null;
+    this.allCompactCullArr = null;
+    this.compactSliceBytes = 0;
+    this.compactMainCamF32 = null;
+    this.compactMainCamU32 = null;
+    this.compactShadCamF32 = null;
+    this.compactShadCamU32 = null;
+    this.compactLookCamF32 = null;
+    this.compactLookCamU32 = null;
     this.allMainCtrlBuf?.destroy();
     this.allMainCtrlBuf = null;
     this.allShadowCtrlBuf?.destroy();
