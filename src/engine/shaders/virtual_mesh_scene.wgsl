@@ -1624,8 +1624,10 @@ fn ignScreen(p: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// 5-tap rotated PCF directional shadow lookup with back-lit early-out
+// 4-tap rotated-quad PCF directional shadow lookup with back-lit early-out
+// (0 ignScreen/sin/cos SFU ops, 20% fewer shadow fetches, zero dither shimmer on moving water!)
 fn sampleSceneShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, clipXY: vec2<f32>) -> f32 {
+  _ = clipXY;
   if (dot(N, sunDir) <= -0.02) {
     return 0.0;
   }
@@ -1644,18 +1646,17 @@ fn sampleSceneShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, cl
   let rad = clight.sunDirAndShadow.w * 1.65;
   let uvC = clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998));
 
-  let ang = ignScreen(clipXY) * 6.2831853;
-  let ca = cos(ang) * rad;
-  let sa = sin(ang) * rad;
-  let o0 = vec2<f32>( ca,  sa);
-  let o1 = vec2<f32>(-sa,  ca);
+  // Fixed 22.5-deg rotated 4-rook quad (4 distinct X and 4 distinct Y coordinates)
+  let rA = rad * 0.88;
+  let rB = rad * 0.36;
+  let o0 = vec2<f32>( rA,  rB);
+  let o1 = vec2<f32>(-rB,  rA);
 
-  var sum = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC, zRef);
-  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o0, zRef);
+  var sum = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o0, zRef);
   sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o0, zRef);
   sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o1, zRef);
   sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o1, zRef);
-  return mix(1.0, sum * 0.2, inBox);
+  return mix(1.0, sum * 0.25, inBox);
 }
 
 // Direct directional light GGX Cook-Torrance BRDF with geometric specular AA & shadowed early-out

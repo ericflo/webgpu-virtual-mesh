@@ -60,19 +60,83 @@ fn build_gtao_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 }
 
-// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (ZERO full-res depth reads, ZERO loop divisions!)
+var<workgroup> smDepth: array<f32, 100>;
+var<workgroup> smAnyNear: atomic<u32>;
+
+fn evalHorizonTap(
+  px: vec2<f32>,
+  limF: vec2<f32>,
+  mip: i32,
+  sampleNdc: vec2<f32>,
+  P: vec3<f32>,
+  N: vec3<f32>,
+  maxR2: f32,
+  invFalloffR2: f32,
+  curMax: f32
+) -> f32 {
+  if (px.x >= 0.0 && px.x < limF.x && px.y >= 0.0 && px.y < limF.y) {
+    let sz = textureLoad(halfDepthTex, vec2<i32>(px), mip).r;
+    if (sz < 60000.0) {
+      let diff = vec3<f32>(sampleNdc * sz, -sz) - P;
+      let d2 = dot(diff, diff);
+      if (d2 > 0.0004 && d2 < maxR2) {
+        let nd = dot(diff, N);
+        if (nd > 0.0) {
+          let sinH = nd * inverseSqrt(d2);
+          return max(curMax, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+        }
+      }
+    }
+  }
+  return curMax;
+}
+
+// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (LDS 10x10 normal preload, wave-uniform far-tile skip,
+// hoisted step fractions, constant-mip unrolled taps & sub-pixel center self-hit skip!)
 @compute @workgroup_size(8, 8)
-fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn compute_gtao(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tIdx = lid.y * 8u + lid.x;
+  if (tIdx == 0u) {
+    atomicStore(&smAnyNear, 0u);
+  }
+  workgroupBarrier();
+
   let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
+  let maxC = aoSize - vec2<i32>(1);
+  let radiusM = params.aoConfig.x;
+  // Smooth horizon cutoff matched to packDepth16 256m saturation: beyond ~140x worldRadiusM (~259m at 1.85m),
+  // micro-crevice AO subtends <1.5 half-res pixels -> skip all horizon fetches!
+  let maxAoDist = max(radiusM * 140.0, 256.0);
+
+  let baseCoord = vec2<i32>(i32(wid.x * 8u) - 1, i32(wid.y * 8u) - 1);
+  let lx0 = i32(tIdx % 10u);
+  let ly0 = i32(tIdx / 10u);
+  let dLoad0 = textureLoad(halfDepthTex, clamp(baseCoord + vec2<i32>(lx0, ly0), vec2<i32>(0), maxC), 0).r;
+  smDepth[tIdx] = dLoad0;
+  var localNear = dLoad0 < maxAoDist;
+  if (tIdx < 36u) {
+    let idx1 = tIdx + 64u;
+    let lx1 = i32(idx1 % 10u);
+    let ly1 = i32(idx1 / 10u);
+    let dLoad1 = textureLoad(halfDepthTex, clamp(baseCoord + vec2<i32>(lx1, ly1), vec2<i32>(0), maxC), 0).r;
+    smDepth[idx1] = dLoad1;
+    if (dLoad1 < maxAoDist) { localNear = true; }
+  }
+  if (localNear) {
+    atomicStore(&smAnyNear, 1u);
+  }
+  workgroupBarrier();
+
   let coord = vec2<i32>(gid.xy);
   if (coord.x >= aoSize.x || coord.y >= aoSize.y) { return; }
 
-  let z0 = textureLoad(halfDepthTex, coord, 0).r;
-  let radiusM = params.aoConfig.x;
-  // Smooth horizon cutoff matched to packDepth16 256m saturation: beyond ~140x worldRadiusM (~259m at 1.85m),
-  // micro-crevice AO subtends <1.5 half-res pixels and maxUvRad clamps above maxR2 -> skip all 24 horizon fetches!
-  let maxAoDist = max(radiusM * 140.0, 256.0);
-  if (z0 >= maxAoDist) {
+  let cIdx = (lid.y + 1u) * 10u + (lid.x + 1u);
+  let z0 = smDepth[cIdx];
+  if (atomicLoad(&smAnyNear) == 0u || z0 >= maxAoDist) {
     textureStore(aoOutTex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
     return;
   }
@@ -85,12 +149,11 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let P = vec3<f32>(baseNdc * z0, -z0);
   let viewDist = max(z0, 0.1);
 
-  // Pick minimum-linear-depth-difference cardinal neighbors from L1-hot halfDepthTex mip 0!
-  let maxC = aoSize - vec2<i32>(1);
-  let zL = textureLoad(halfDepthTex, max(coord + vec2<i32>(-1, 0), vec2<i32>(0)), 0).r;
-  let zR = textureLoad(halfDepthTex, min(coord + vec2<i32>( 1, 0), maxC), 0).r;
-  let zU = textureLoad(halfDepthTex, max(coord + vec2<i32>( 0,-1), vec2<i32>(0)), 0).r;
-  let zD = textureLoad(halfDepthTex, min(coord + vec2<i32>( 0, 1), maxC), 0).r;
+  // Zero-fetch LDS cardinal depth neighbors for crisp discontinuity-preserving surface normal!
+  let zL = smDepth[cIdx - 1u];
+  let zR = smDepth[cIdx + 1u];
+  let zU = smDepth[cIdx - 10u];
+  let zD = smDepth[cIdx + 10u];
 
   let useL = abs(zL - z0) < abs(zR - z0);
   let useU = abs(zU - z0) < abs(zD - z0);
@@ -108,6 +171,7 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let invFalloffR2 = 1.0 / ((radiusM * 1.65) * (radiusM * 1.65));
   let projScale = abs(params.invProj[0][0]);
   let maxUvRad = clamp(radiusM / max(viewDist * projScale * 2.0, 0.15), 0.008, 0.095);
+  let maxPxRad = maxUvRad * max(aoSizeF.x, aoSizeF.y);
 
   let jitter = ign(vec2<f32>(gid.xy));
   let baseAngle = jitter * 3.14159265;
@@ -117,8 +181,16 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
   let basePx0 = uv * aoSizeF;
   let basePx1 = uv * mip1SizeF;
 
-  // 3 opposite-pair slices (= 6 exact 60-degree directions): steps 1-2 hit L2-hot mip 0,
-  // long-radius steps 3-4 hit L1-hot mip 1 (16x smaller footprint than full-res depth!)
+  // Hoist squared radial step fractions ONCE outside the 3-slice loop (3x fewer ALU ops!)
+  let jOff = -0.35 + jitter * 0.45;
+  let f1 = (1.0 + jOff) * 0.25; let s1 = f1 * f1;
+  let f2 = (2.0 + jOff) * 0.25; let s2 = f2 * f2;
+  let f3 = (3.0 + jOff) * 0.25; let s3 = f3 * f3;
+  let f4 = (4.0 + jOff) * 0.25; let s4 = f4 * f4;
+  // When maxPxRad < 12px (mid/far pixels > ~55m), s1 * maxPxRad < 0.8px lands on the exact same center texel!
+  let runStep1 = maxPxRad >= 12.0;
+
+  // 3 opposite-pair slices (= 6 exact 60-degree directions) with constant-mip unrolled taps
   var rotX = cos(baseAngle);
   var rotY = sin(baseAngle);
   var occSum = 0.0;
@@ -130,48 +202,28 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     var maxSinP = 0.0;
     var maxSinN = 0.0;
 
-    for (var si = 1; si <= 4; si = si + 1) {
-      let stepFrac = (f32(si) - 0.35 + jitter * 0.45) * 0.25;
-      let s2 = stepFrac * stepFrac;
-      let dNdc = dirNdc * s2;
-      let useM1 = si >= 3;
-      let mip = select(0, 1, useM1);
-      let limF = select(aoSizeF, mip1SizeF, useM1);
-      let bPx = select(basePx0, basePx1, useM1);
-      let dPx = select(dirPx0, dirPx1, useM1) * s2;
-
-      let pxP = bPx + dPx;
-      if (pxP.x >= 0.0 && pxP.x < limF.x && pxP.y >= 0.0 && pxP.y < limF.y) {
-        let sz = textureLoad(halfDepthTex, vec2<i32>(pxP), mip).r;
-        if (sz < 60000.0) {
-          let diff = vec3<f32>((baseNdc + dNdc) * sz, -sz) - P;
-          let d2 = dot(diff, diff);
-          if (d2 > 0.0004 && d2 < maxR2) {
-            let nd = dot(diff, N);
-            if (nd > 0.0) {
-              let sinH = nd * inverseSqrt(d2);
-              maxSinP = max(maxSinP, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
-            }
-          }
-        }
-      }
-
-      let pxN = bPx - dPx;
-      if (pxN.x >= 0.0 && pxN.x < limF.x && pxN.y >= 0.0 && pxN.y < limF.y) {
-        let sz = textureLoad(halfDepthTex, vec2<i32>(pxN), mip).r;
-        if (sz < 60000.0) {
-          let diff = vec3<f32>((baseNdc - dNdc) * sz, -sz) - P;
-          let d2 = dot(diff, diff);
-          if (d2 > 0.0004 && d2 < maxR2) {
-            let nd = dot(diff, N);
-            if (nd > 0.0) {
-              let sinH = nd * inverseSqrt(d2);
-              maxSinN = max(maxSinN, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
-            }
-          }
-        }
-      }
+    if (runStep1) {
+      let dPx1 = dirPx0 * s1;
+      let dNdc1 = dirNdc * s1;
+      maxSinP = evalHorizonTap(basePx0 + dPx1, aoSizeF, 0, baseNdc + dNdc1, P, N, maxR2, invFalloffR2, maxSinP);
+      maxSinN = evalHorizonTap(basePx0 - dPx1, aoSizeF, 0, baseNdc - dNdc1, P, N, maxR2, invFalloffR2, maxSinN);
     }
+
+    let dPx2 = dirPx0 * s2;
+    let dNdc2 = dirNdc * s2;
+    maxSinP = evalHorizonTap(basePx0 + dPx2, aoSizeF, 0, baseNdc + dNdc2, P, N, maxR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx0 - dPx2, aoSizeF, 0, baseNdc - dNdc2, P, N, maxR2, invFalloffR2, maxSinN);
+
+    let dPx3 = dirPx1 * s3;
+    let dNdc3 = dirNdc * s3;
+    maxSinP = evalHorizonTap(basePx1 + dPx3, mip1SizeF, 1, baseNdc + dNdc3, P, N, maxR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx1 - dPx3, mip1SizeF, 1, baseNdc - dNdc3, P, N, maxR2, invFalloffR2, maxSinN);
+
+    let dPx4 = dirPx1 * s4;
+    let dNdc4 = dirNdc * s4;
+    maxSinP = evalHorizonTap(basePx1 + dPx4, mip1SizeF, 1, baseNdc + dNdc4, P, N, maxR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx1 - dPx4, mip1SizeF, 1, baseNdc - dNdc4, P, N, maxR2, invFalloffR2, maxSinN);
+
     occSum += maxSinP + maxSinN;
     let nextX = rotX * 0.5 - rotY * 0.866025404;
     let nextY = rotX * 0.866025404 + rotY * 0.5;
@@ -179,10 +231,14 @@ fn compute_gtao(@builtin(global_invocation_id) gid: vec3<u32>) {
     rotY = nextY;
   }
 
+  let lz = packDepth16(viewDist);
+  if (occSum <= 0.0001) {
+    textureStore(aoOutTex, coord, vec4<f32>(1.0, lz.x, lz.y, 1.0));
+    return;
+  }
   let distFade = 1.0 - smoothstep(maxAoDist * 0.78, maxAoDist, z0);
   let rawAo = clamp(1.0 - (occSum * (1.0 / 6.0)) * params.aoConfig.y * distFade, 0.08, 1.0);
   let ao = rawAo * mix(sqrt(rawAo), rawAo, 0.30);
-  let lz = packDepth16(viewDist);
   textureStore(aoOutTex, coord, vec4<f32>(ao, lz.x, lz.y, 1.0));
 }
 
@@ -258,13 +314,15 @@ fn blur_gtao(
     let w = weights[k];
     let zL = smBlurZ[centerIdx - k];
     let dzL = (zL - z0) * invScaleZ;
-    let dwL = exp2(-dzL * dzL * 3.6067376) * w;
+    let uL = dzL * dzL * 1.25;
+    let dwL = w / (1.0 + uL * (2.0 + uL));
     acc += smBlurAo[centerIdx - k] * dwL;
     wSum += dwL;
 
     let zR = smBlurZ[centerIdx + k];
     let dzR = (zR - z0) * invScaleZ;
-    let dwR = exp2(-dzR * dzR * 3.6067376) * w;
+    let uR = dzR * dzR * 1.25;
+    let dwR = w / (1.0 + uR * (2.0 + uR));
     acc += smBlurAo[centerIdx + k] * dwR;
     wSum += dwR;
   }
