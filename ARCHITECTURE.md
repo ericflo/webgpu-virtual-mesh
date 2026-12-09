@@ -165,7 +165,8 @@ Non-resident clusters on the ideal target cut (`!isReady && !wantsFiner`) emit d
 
 - **Strict Universal Limits:** Every compute and render bind group stays strictly within WebGPU 1.0 Core limits (`<= 8` storage buffers, `<= 4` storage textures, `firstInstance = 0` everywhere — encoding the 4 draw buckets cleanly in core `firstVertex = 0 / 512 / 1024 / 1536`).
 - **4 KB Cross-Asset `SharedGpuPageArena` (`src/engine/shared-pool.ts`):**
-  - Dual-ended block allocator (16 KB aligned low-end, >16 KB high-end downward) with adjacent-copy coalescing into a single 4 MB `stagingGpuBuf`.
+  - The allocator places 16 KB pages at the low end and larger pages at the high end. Adjacent uploads share a copy command. Decoded pages go directly into a 4 MiB mapped transfer buffer. If it is still in use, a separate 4 MiB buffer accepts queue writes.
+  - Direct scene-renderer callers can call `beginFeedbackReadbacks(slotIdx, frameIndex)` after submitting each frame, including when `slotIdx` is −1, to recycle mapped transfer memory. `VirtualMeshRenderer` does this automatically.
   - O(1) exact-4-block contiguous span admission cache built **once per frame** across all slices (via two-phase feedback in `VirtualMeshSceneRenderer.beginFeedbackReadbacks`).
   - Zero-GC lazy-sorted size-class LRU eviction + opportunistic `priority=0` stale-only installs (`pageLoadFrame=0, pageLastUsedFrame=0`) that never evict active pages and eliminate tight-pool drops (`0` drops / `1.00×` waste).
 - **Single-Pass Topological DAG Demand (`src/engine/streaming-manager.ts`):**

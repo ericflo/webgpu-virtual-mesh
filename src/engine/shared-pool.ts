@@ -1943,7 +1943,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.totalInstalls++;
       this.markPageDirty(pid, entry.startBlock);
 
-      // Coalesced staging upload (1 writeBuffer/frame via arena.endInstallBatch!)
+      // Adjacent pages can share a GPU copy when the arena finishes the batch.
       const dstByteOff = entry.startBlock * SHARED_BLOCK_BYTES;
       const alignedBytes = (byteLen + 3) & ~3;
       this.arena.stagePageUpload(dstByteOff, item.payload, alignedBytes);
