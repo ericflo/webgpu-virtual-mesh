@@ -126,6 +126,9 @@ export class VirtualMeshRenderer {
   private uniformArrayBuf = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
   private uniformF32 = new Float32Array(this.uniformArrayBuf);
   private uniformU32 = new Uint32Array(this.uniformArrayBuf);
+  private selectionUniformsMatch = false;
+  private steadyCutPool: GpuPagePool | null = null;
+  private steadyCutRevision = -1;
   private uploadedUniforms = new Uint32Array(UNIFORM_BUFFER_SIZE / 4);
 
   private clusterMetaBuffer: GPUBuffer | null = null;
@@ -741,6 +744,7 @@ export class VirtualMeshRenderer {
   }
 
   private destroyHizResources(): void {
+    this.steadyCutPool = null;
     if (!this.hizRes) return;
     this.hizRes.depthTex.destroy();
     this.hizRes.hizTex.destroy();
@@ -1001,6 +1005,7 @@ export class VirtualMeshRenderer {
     }
     if (!this.meta) return;
 
+    this.steadyCutPool = null;
     this.streaming?.destroy();
     this.pool?.destroy();
 
@@ -1098,6 +1103,7 @@ export class VirtualMeshRenderer {
   }
 
   invalidateHiZ(): void {
+    this.steadyCutPool = null;
     this.prevHizValid = false;
     this.stationarySteadyFrames = 0;
     this.cameraMovingFrames = 24;
@@ -1199,13 +1205,24 @@ export class VirtualMeshRenderer {
     let first = 0;
     let end = u32.length;
     while (first < end && u32[first] === previous[first]) first++;
-    if (first === end) return 0;
+    if (first === end) {
+      this.selectionUniformsMatch = true;
+      return 0;
+    }
     while (u32[end - 1] === previous[end - 1]) end--;
+    // Only the frame counter and elapsed time may vary for an identical cut.
+    this.selectionUniformsMatch =
+      first >= 120 && end <= 125 &&
+      u32[121] === previous[121] && u32[122] === previous[122] && u32[123] === previous[123];
     const offset = first * 4;
     const size = (end - first) * 4;
     this.device.queue.writeBuffer(this.uniformBuffer, offset, this.uniformArrayBuf, offset, size);
     previous.set(u32);
     return size;
+  }
+
+  private canReuseStudioCut(pool: GpuPagePool): boolean {
+    return this.selectionUniformsMatch && this.steadyCutPool === pool && this.steadyCutRevision === pool.tableRevision;
   }
 
   private readonly sceneEncoderDesc: GPUCommandEncoderDescriptor = { label: 'vgm-scene-frame' };
@@ -1343,6 +1360,19 @@ export class VirtualMeshRenderer {
     this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
     if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
+    const activeStreaming =
+      this.cameraMovingFrames > 0 || !this.streaming.isConverged() || uploadStats.pagesInstalled > 0;
+    const feedbackInterval = activeStreaming ? 1 : 16;
+    const stats = this.feedback.getLatest()?.stats;
+    const steadyCut = usePrevHiZ && !runPhase2 && !activeStreaming &&
+      stats?.fallbackClusters === 0 && stats.requestedPages === 0;
+    // Reuse the indirect draws between feedback samples. On a readback frame,
+    // run the cull to refresh the visible pages' LRU stamps for the streamer.
+    const reuseCut = steadyCut && this.canReuseStudioCut(this.pool) &&
+      !this.feedback.canEncode(this.frameIndex, feedbackInterval);
+    this.steadyCutPool = steadyCut ? this.pool : null;
+    this.steadyCutRevision = this.pool.tableRevision;
+
     const canvasView = this.context.getCurrentTexture().createView();
     const colorView = canvasView;
     const activeRenderPipe =
@@ -1357,7 +1387,7 @@ export class VirtualMeshRenderer {
     const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
 
     // Clear per-frame group requests BEFORE Phase 1 culling so stats.requestedPages is 100% exact every frame!
-    if (this.pageRequestBuffer) {
+    if (!reuseCut && this.pageRequestBuffer) {
       encoder.clearBuffer(this.pageRequestBuffer);
     }
 
@@ -1374,15 +1404,17 @@ export class VirtualMeshRenderer {
           }
         : {}),
     });
-    p1Compute.setBindGroup(0, this.computeBG0);
-    p1Compute.setBindGroup(1, this.computeBG1);
-    p1Compute.setPipeline(this.resetPipeline);
-    p1Compute.dispatchWorkgroups(1);
-    p1Compute.setPipeline(this.cullPhase1Pipeline);
-    p1Compute.dispatchWorkgroups(totalWg);
-    if (runPhase2 && usePrevHiZ) {
-      p1Compute.setPipeline(this.preparePhase2Pipeline);
+    if (!reuseCut) {
+      p1Compute.setBindGroup(0, this.computeBG0);
+      p1Compute.setBindGroup(1, this.computeBG1);
+      p1Compute.setPipeline(this.resetPipeline);
       p1Compute.dispatchWorkgroups(1);
+      p1Compute.setPipeline(this.cullPhase1Pipeline);
+      p1Compute.dispatchWorkgroups(totalWg);
+      if (runPhase2 && usePrevHiZ) {
+        p1Compute.setPipeline(this.preparePhase2Pipeline);
+        p1Compute.dispatchWorkgroups(1);
+      }
     }
     p1Compute.end();
 
@@ -1509,14 +1541,6 @@ export class VirtualMeshRenderer {
     // 6. Throttled non-blocking GPU->CPU residency feedback copy
     //    Poll every frame during active streaming/motion for minimal convergence latency,
     //    then throttle to every 16 frames once converged & stationary!
-    const latestFb = this.feedback.getLatest();
-    const hasFallbacks = latestFb !== null && latestFb.stats.fallbackClusters > 0 && !this.streaming.isConverged();
-    const activeStreaming =
-      this.cameraMovingFrames > 0 ||
-      !this.streaming.isConverged() ||
-      uploadStats.pagesInstalled > 0 ||
-      hasFallbacks;
-    const feedbackInterval = activeStreaming ? 1 : 16;
     const fbSlot = this.feedback.encodeIfReady(
       encoder,
       this.controlBuffer,
@@ -1775,6 +1799,9 @@ export class VirtualMeshRenderer {
     const runPhase2 = doTwoPhaseHiZ && !capCameraMatches;
 
     this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    const reuseCut = capCameraMatches && this.canReuseStudioCut(activePool);
+    // Captures share the live renderer's indirect and visible-cluster buffers.
+    if (!reuseCut) this.steadyCutPool = null;
 
     const colorTex = this.device.createTexture({
       label: 'vgm-capture-color',
@@ -1831,15 +1858,17 @@ export class VirtualMeshRenderer {
           }
         : {}),
     });
-    p1Compute.setBindGroup(0, computeBG0);
-    p1Compute.setBindGroup(1, this.computeBG1);
-    p1Compute.setPipeline(this.resetPipeline);
-    p1Compute.dispatchWorkgroups(1);
-    p1Compute.setPipeline(this.cullPhase1Pipeline);
-    p1Compute.dispatchWorkgroups(totalWg);
-    if (runPhase2 && usePrevHiZ) {
-      p1Compute.setPipeline(this.preparePhase2Pipeline);
+    if (!reuseCut) {
+      p1Compute.setBindGroup(0, computeBG0);
+      p1Compute.setBindGroup(1, this.computeBG1);
+      p1Compute.setPipeline(this.resetPipeline);
       p1Compute.dispatchWorkgroups(1);
+      p1Compute.setPipeline(this.cullPhase1Pipeline);
+      p1Compute.dispatchWorkgroups(totalWg);
+      if (runPhase2 && usePrevHiZ) {
+        p1Compute.setPipeline(this.preparePhase2Pipeline);
+        p1Compute.dispatchWorkgroups(1);
+      }
     }
     p1Compute.end();
 
@@ -2061,6 +2090,7 @@ export class VirtualMeshRenderer {
   }
 
   private unloadAsset(): void {
+    this.steadyCutPool = null;
     this.sceneRenderer?.destroy();
     this.sceneRenderer = null;
     this.isSceneMode = false;

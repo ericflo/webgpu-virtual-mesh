@@ -569,6 +569,9 @@ export class VirtualMeshSceneRenderer {
   private totalFeedbackReqBytes = 0;
   private cullWorkBuf: GPUBuffer | null = null;
   private mainCullWorkU32 = new Uint32Array(MAX_MAIN_CULL_WGS);
+  // Each nonempty (group, visible slot, workgroup count) run completely describes
+  // its consecutive words. An identical prefix is already in the GPU buffer.
+  private mainCullRuns: number[] = [];
   private lookCullWorkU32 = new Uint32Array(MAX_LOOK_CULL_WGS);
   private shadCullWorkU32 = new Uint32Array(MAX_SHAD_CULL_WGS);
   private mainFallbackGroupsScratch: SceneAssetGroup[] = [];
@@ -2100,6 +2103,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       size: Math.max(256, totalFeedbackWords * 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
+    this.mainCullRuns.length = 0;
     this.cullWorkBuf = this.device.createBuffer({
       label: 'vgm-scene-cull-work',
       size: (CULL_WORK_MAIN_CHUNKS + CULL_WORK_LOOK_CHUNKS + CULL_WORK_SHAD_CHUNKS) * CULL_WORK_CHUNK_BYTES,
@@ -5110,6 +5114,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Pack exact front-to-back per-instance workgroup list for single-dispatch cull_scene_all
       // (zero empty 2D rectangular waves, zero inter-asset GPU barriers, O(1) L0-cached lookup!)
       const mainWork = this.mainCullWorkU32;
+      const runs = this.mainCullRuns;
+      let runIndex = 0;
+      let dirtyWorkStart = -1;
       for (let i = 0; i < visGroupCnt; i++) {
         const g = sortedVisGroups[i].g;
         const gi = g.groupIndex;
@@ -5149,14 +5156,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (let s = 0; s < mvc; s++) {
           const wCount = visWg[s] & 0x7fff;
           const baseBits = grpBits | ((s & 127) << 19);
-          for (let w = 0; w < wCount; w++) {
-            mainWork[totalMainWgs++] = baseBits | w;
+          if (wCount === 0) continue;
+          const run = baseBits | wCount;
+          if (dirtyWorkStart < 0 && runs[runIndex] !== run) dirtyWorkStart = totalMainWgs;
+          if (dirtyWorkStart >= 0) {
+            runs[runIndex] = run;
+            for (let w = 0; w < wCount; w++) {
+              mainWork[totalMainWgs + w] = baseBits | w;
+            }
           }
+          totalMainWgs += wCount;
+          runIndex++;
         }
       }
-      if (totalMainWgs > 0 && this.cullWorkBuf) {
-        uploadedBytes += totalMainWgs * 4;
-        this.device.queue.writeBuffer(this.cullWorkBuf, 0, mainWork, 0, totalMainWgs);
+      runs.length = runIndex;
+      if (dirtyWorkStart >= 0 && this.cullWorkBuf) {
+        const dirtyWords = totalMainWgs - dirtyWorkStart;
+        this.device.queue.writeBuffer(this.cullWorkBuf, dirtyWorkStart * 4, mainWork, dirtyWorkStart, dirtyWords);
+        uploadedBytes += dirtyWords * 4;
       }
 
       let totalLookWgs = 0;

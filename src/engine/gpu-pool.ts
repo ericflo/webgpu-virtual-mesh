@@ -101,6 +101,8 @@ export class GpuPagePool implements IPagePool {
 
   private freeSlots: number[] = [];
   residentPageCount = 0;
+  /** Changes whenever the GPU page table or DAG readiness bits are updated. */
+  tableRevision = 0;
   private residentGeometryBytes = 0;
   private totalEvictions = 0;
   private totalInstalls = 0;
@@ -731,6 +733,7 @@ export class GpuPagePool implements IPagePool {
 
     // 2. Upload ONLY dirty pageTable entries (coalesced contiguous runs)
     if (this.dirtyPageIds.length > 0) {
+      this.tableRevision++;
       this.dirtyPageIds.sort((a, b) => a - b);
       let i = 0;
       while (i < this.dirtyPageIds.length) {
@@ -769,6 +772,7 @@ export class GpuPagePool implements IPagePool {
     // 3. Upload ONLY dirty 2-bit groupReady/groupForceRefine bitfield words (typically 4-64 bytes!)
     const dirtyBits = this.dag.dirtyBitWordIds;
     if (dirtyBits.length > 0) {
+      this.tableRevision++;
       dirtyBits.sort((a, b) => a - b);
       let i = 0;
       while (i < dirtyBits.length) {
@@ -835,6 +839,7 @@ export class GpuPagePool implements IPagePool {
     }
     combined.set(this.groupBitWords, this.groupBitsWordOffset);
     this.device.queue.writeBuffer(this.pageTableBuffer, 0, combined);
+    this.tableRevision++;
   }
 
   getStats() {
