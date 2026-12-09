@@ -1,3 +1,4 @@
+import { parseVgmMetaPrefix, type VgmMetadata } from './vgm-format.ts';
 import type { Vec3 } from './math.ts';
 import { decodeVmz8FromVgsStreamsInto, warmUpVmz8Decoder } from './meshlet-decoder.ts';
 import {
@@ -6,18 +7,24 @@ import {
   type VgsCodebookSet,
 } from './vgs-codec.ts';
 
+export interface WorkerCodebooks {
+  vgsFlags: number;
+  numCodebooks: number;
+  codebookBlob: Uint8Array;
+  aabbExtent: Vec3;
+}
+
 export type DecodeWorkerRequest =
+  | { type: 'metadata'; jobId: number; assetId: string; buffer: ArrayBuffer; wireBytes: number }
   | {
       type: 'vgs_init';
       jobId: number;
       assetId: string;
-      vgsFlags: number;
-      numCodebooks: number;
-      codebookBlob: Uint8Array;
-      aabbExtent: Vec3;
+      codebooks: WorkerCodebooks;
     }
   | {
       type: 'vgs_range';
+      codebooks?: WorkerCodebooks;
       jobId: number;
       assetId: string;
       url: string;
@@ -31,6 +38,7 @@ export type DecodeWorkerRequest =
       gapRelOffsets?: Uint32Array;
       gapByteLengths?: Uint32Array;
       preloadedBuf?: ArrayBuffer;
+      retainFetchedRange?: boolean;
       simDelayMs?: number;
       simKbps?: number;
     }
@@ -52,6 +60,7 @@ export interface VgsRangeWorkerResult {
   byteOffsets: Uint32Array;
   byteLengths: Uint32Array;
   packedBuffer: ArrayBuffer;
+  fetchedRange?: ArrayBuffer;
   gapPageIds?: Uint32Array;
   gapOffsets?: Uint32Array;
   gapLengths?: Uint32Array;
@@ -60,6 +69,7 @@ export interface VgsRangeWorkerResult {
 
 export type DecodeWorkerResponse =
   | VgsRangeWorkerResult
+  | { type: 'metadata_ok'; jobId: number; meta: VgmMetadata }
   | { type: 'fetched'; jobId: number }
   | { type: 'pong'; jobId: number }
   | { type: 'err'; jobId: number; aborted: boolean; message: string };
@@ -71,12 +81,6 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
   const msg = ev.data;
   if (msg.type === 'ping') {
     warmUpVmz8Decoder();
-    self.postMessage({ type: 'pong', jobId: msg.jobId } satisfies DecodeWorkerResponse);
-    return;
-  }
-  if (msg.type === 'vgs_init') {
-    const cbSet = parseVgsCodebooks(msg.codebookBlob, msg.numCodebooks, msg.vgsFlags);
-    vgsAssetCache.set(msg.assetId, { cbSet, aabbExtent: msg.aabbExtent });
     self.postMessage({ type: 'pong', jobId: msg.jobId } satisfies DecodeWorkerResponse);
     return;
   }
@@ -93,6 +97,21 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
   activeControllers.set(msg.jobId, controller);
 
   try {
+    if (msg.type === 'metadata') {
+      const meta = parseVgmMetaPrefix(msg.assetId, msg.buffer, msg.wireBytes);
+      const transfers: Transferable[] = [meta.clusterMetaBytes.buffer, meta.groupCanBypass.buffer];
+      for (const page of meta.rootPagesData.values()) transfers.push(page.buffer);
+      (self as unknown as Worker).postMessage({ type: 'metadata_ok', jobId: msg.jobId, meta } satisfies DecodeWorkerResponse, transfers);
+      return;
+    }
+    if (msg.codebooks) {
+      const { codebookBlob, numCodebooks, vgsFlags, aabbExtent } = msg.codebooks;
+      vgsAssetCache.set(msg.assetId, { cbSet: parseVgsCodebooks(codebookBlob, numCodebooks, vgsFlags), aabbExtent });
+    }
+    if (msg.type === 'vgs_init') {
+      self.postMessage({ type: 'pong', jobId: msg.jobId } satisfies DecodeWorkerResponse);
+      return;
+    }
     const cached = vgsAssetCache.get(msg.assetId);
     if (!cached) {
       throw new Error(`VGS1 codebooks not initialized for asset ${msg.assetId}`);
@@ -181,7 +200,10 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
     let gapOffsets: Uint32Array | undefined;
     let gapLengths: Uint32Array | undefined;
     let gapBuffer: ArrayBuffer | undefined;
-    if (msg.gapPageIds && msg.gapPageIds.length > 0 && msg.gapRelOffsets && msg.gapByteLengths) {
+    const fetchedRange = msg.retainFetchedRange && wireBytes > 0 ? buf : undefined;
+    if (fetchedRange) {
+      transfers.push(fetchedRange);
+    } else if (msg.gapPageIds && msg.gapPageIds.length > 0 && msg.gapRelOffsets && msg.gapByteLengths) {
       const gc = msg.gapPageIds.length;
       let gTot = 0;
       for (let i = 0; i < gc; i++) gTot += msg.gapByteLengths[i];
@@ -210,6 +232,7 @@ self.onmessage = async (ev: MessageEvent<DecodeWorkerRequest>) => {
       byteOffsets,
       byteLengths,
       packedBuffer,
+      fetchedRange,
       gapPageIds,
       gapOffsets,
       gapLengths,

@@ -59,6 +59,7 @@ export class MultiAssetStreamCoordinator {
   private perMemberPids: number[][] = [];
   private perMemberRanks: number[][] = [];
   private allPlans: GlobalPlanEntry[] = [];
+  private nextPlan = 0;
 
   private lastSimDelayMs = 0;
   private lastSimKbps = 0;
@@ -71,6 +72,7 @@ export class MultiAssetStreamCoordinator {
       a.assetId < b.assetId ? -1 : a.assetId > b.assetId ? 1 : 0
     );
     streaming.setExternalCoordinator(() => this.schedulePump());
+    this.invalidatePlans();
   }
 
   clear(): void {
@@ -90,6 +92,7 @@ export class MultiAssetStreamCoordinator {
   }
 
   abortAll(): void {
+    this.invalidatePlans();
     for (const b of this.activeBatches.values()) {
       this.releaseNetworkSlot(b);
       b.controller.abort();
@@ -125,7 +128,14 @@ export class MultiAssetStreamCoordinator {
     }
   }
 
+  private invalidatePlans(): void {
+    this.allPlans.length = 0;
+    this.nextPlan = 0;
+  }
+
   schedulePump(): void {
+    // A new demand snapshot can reprioritize or cancel queued ranges.
+    this.invalidatePlans();
     if (this.destroyed || this.pumpScheduled) return;
     this.pumpScheduled = true;
     queueMicrotask(() => {
@@ -140,19 +150,37 @@ export class MultiAssetStreamCoordinator {
   private pump(): void {
     if (this.destroyed) return;
     if (this.netSim.delayMs !== this.lastSimDelayMs || this.netSim.kbps !== this.lastSimKbps) {
+      this.invalidatePlans();
       this.lastSimDelayMs = this.netSim.delayMs;
       this.lastSimKbps = this.netSim.kbps;
       this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     }
     const mList = this.memberList;
-    const mCount = mList.length;
-    if (mCount === 0) return;
+    if (mList.length === 0) return;
 
     const isRemoteWan = isRemoteHttpOrigin() && this.netSim.delayMs === 0;
     const maxNetPipe = isRemoteWan ? 24 : 16;
     const maxTotalActive = isRemoteWan ? 32 : 24;
     if (this.activeNetBatches >= maxNetPipe || this.activeBatches.size >= maxTotalActive) return;
 
+    if (this.nextPlan === this.allPlans.length) {
+      this.nextPlan = 0;
+      this.allPlans.length = 0;
+      this.planPendingRanges(mList);
+    }
+    // The ranges in one plan are disjoint. Refill free slots from it as workers
+    // finish, without sorting and rebuilding all remaining ranges per callback.
+    while (this.nextPlan < this.allPlans.length && this.activeBatches.size < maxTotalActive) {
+      const { member, plan } = this.allPlans[this.nextPlan];
+      if (plan.wireSpanBytes > 0 && this.activeNetBatches >= maxNetPipe) break;
+      this.nextPlan++;
+      member.streaming.markExternalInFlight(plan.pageIds);
+      void this.dispatchStaticVgsPlan(member, plan);
+    }
+  }
+
+  private planPendingRanges(mList: CoordinatedMember[]): void {
+    const mCount = mList.length;
     let totalDemandHint = 0;
     for (let mi = 0; mi < mCount; mi++) {
       totalDemandHint += mList[mi].streaming.getPendingDemandHint();
@@ -226,10 +254,9 @@ export class MultiAssetStreamCoordinator {
         ? 384 * 1024
         : maxGapBytes > 0
         ? 320 * 1024
-        : 192 * 1024;
+        : 64 * 1024;
 
     const allPlans = this.allPlans;
-    allPlans.length = 0;
     for (let mi = 0; mi < mCount; mi++) {
       const pids = perMemberPids[mi];
       if (pids.length === 0) continue;
@@ -256,16 +283,6 @@ export class MultiAssetStreamCoordinator {
     if (allPlans.length > 1) {
       allPlans.sort(compareGlobalPlans);
     }
-
-    for (let i = 0; i < allPlans.length; i++) {
-      const { member, plan } = allPlans[i];
-      const isLocal = plan.wireSpanBytes === 0;
-      if (!isLocal && this.activeNetBatches >= maxNetPipe) break;
-      if (this.activeBatches.size >= maxTotalActive) break;
-      member.streaming.markExternalInFlight(plan.pageIds);
-      void this.dispatchStaticVgsPlan(member, plan);
-    }
-    allPlans.length = 0;
   }
 
   private async dispatchStaticVgsPlan(

@@ -1,3 +1,5 @@
+export { prepareSceneSource, type PreparedSceneSource } from './scene-source.ts';
+export { requestVirtualMeshDevice, type VirtualMeshDevice } from './device.ts';
 // Public reusable WebGPU Virtualized Geometry Library API
 // Zero demo/scene coupling — any WebGPU game or engine can import directly from this entry point.
 

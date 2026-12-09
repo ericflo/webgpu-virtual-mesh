@@ -28,10 +28,7 @@ import { MultiAssetStreamCoordinator } from './multi-stream.ts';
 import { StreamingManager, type StreamingLookaheadOptions } from './streaming-manager.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 import { computeSunShadowViewProj, SHADOW_MAP_SIZE } from './world-lighting.ts';
-import {
-  fetchStaticWorldMetas,
-  fetchStaticWorldTextures,
-} from './static-range-source.ts';
+import { prepareSceneSource, type PreparedSceneSource } from './scene-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 import {
   buildInstanceMat4,
@@ -162,10 +159,8 @@ interface SceneAssetGroup {
   shadowBucketOffsets: number[];
   totalClusterWgX: number;
   // Shared deduplicated textures & views (single-layer 2d views into packed texture_2d_array when unified!)
-  diffTex: GPUTexture;
-  norTex: GPUTexture; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
-  diffView: GPUTextureView;
-  norView: GPUTextureView;
+  diffView?: GPUTextureView;
+  norView?: GPUTextureView;
   // Bind groups (rebuilt on pool resize)
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
@@ -232,18 +227,12 @@ async function uploadBaseMipTexture2D(
   device: GPUDevice,
   url: string,
   cache: Map<string, GPUTexture>,
-  preloadedBlob?: Blob
+  decodeTexture: (url: string) => Promise<ImageBitmap>
 ): Promise<{ tex: GPUTexture; needsMips: boolean }> {
   const existing = cache.get(url);
   if (existing) return { tex: existing, needsMips: false };
 
-  let blob = preloadedBlob;
-  if (!blob) {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`Failed to fetch texture ${url}: HTTP ${resp.status}`);
-    blob = await resp.blob();
-  }
-  const bmp = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+  const bmp = await decodeTexture(url);
 
   const size = Math.min(1024, Math.max(bmp.width, bmp.height));
   // Clamp to power-of-two <= 1024 for clean complete mipmap chains
@@ -715,10 +704,10 @@ export class VirtualMeshSceneRenderer {
   private prezFloorPipeline!: GPURenderPipeline;
   private getFallbackUvPipeline!: () => GPURenderPipeline;
   private getFallbackTriplanarPipeline!: () => GPURenderPipeline;
-  private visResolveDebugPipeline!: GPURenderPipeline;
+  private getDebugResolvePipeline!: () => GPURenderPipeline;
   private visResolveAllUvPipeline!: GPURenderPipeline;
   private visResolveAllTriPipeline!: GPURenderPipeline;
-  private prepareShadingPipelines!: () => Promise<void>;
+  private loading?: Promise<void>;
   private mainFloorPipeline!: GPURenderPipeline;
   private skyPipeline!: GPURenderPipeline;
   private frustumPipeline!: GPURenderPipeline;
@@ -972,7 +961,6 @@ export class VirtualMeshSceneRenderer {
       2_000_000,
       Math.min(TARGET_MAX_GLOBAL_SURV_TRIS, Math.floor(maxStorageBytes / 8))
     );
-    this.initPipelinesAndSharedResources();
     this.shadowPassDesc.depthStencilAttachment = this.shadowDepthAtt;
     this.visPassDesc.colorAttachments = [this.visColorAtt];
     this.visPassDesc.depthStencilAttachment = this.visDepthAtt;
@@ -990,7 +978,7 @@ export class VirtualMeshSceneRenderer {
     this.defaultShadowBoundsScratch.focus = this.defaultShadowFocusScratch;
   }
 
-  private initPipelinesAndSharedResources(): void {
+  private async initPipelinesAndSharedResources(): Promise<void> {
     const device = this.device;
 
     const materialHooksWgsl = this.scene.shaderHooks?.materialAndEnvWgsl ?? defaultSceneHooksWgsl;
@@ -1079,24 +1067,6 @@ export class VirtualMeshSceneRenderer {
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     this.shadowMapView = this.shadowMapTex.createView();
-
-    // Pre-bake L2-hot 256x256 seamless periodic C2 gradient-noise LUT (rgba8unorm, 256KB — 2x full-rate TMU bilinear!):
-    // .r = val in [0,1] (period=32), .gb = exact zero-bias analytical (dVal/dx, dVal/dy) in [-1.5, +1.5], .a = 2x-freq octave (period=64)
-    const lutSize = 256;
-    const lutData = VirtualMeshSceneRenderer.noiseLutData ??= this.buildPeriodicNoiseLutU8(lutSize, 32, 64);
-    this.noiseLutTex = device.createTexture({
-      label: 'vgm-scene-noise-lut-256',
-      size: { width: lutSize, height: lutSize },
-      format: 'rgba8unorm',
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-    });
-    device.queue.writeTexture(
-      { texture: this.noiseLutTex },
-      lutData.buffer,
-      { bytesPerRow: lutSize * 4 },
-      { width: lutSize, height: lutSize }
-    );
-    this.noiseLutView = this.noiseLutTex.createView();
 
     // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
     const mkU = (label: string, size: number) =>
@@ -1470,6 +1440,12 @@ export class VirtualMeshSceneRenderer {
     });
 
     // --- Compute Pipelines ---
+    const lightOnlyLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.emptyBGL, this.lightBGL],
+    });
+    // Start the material shaders before queuing the remaining pipeline work.
+    const pending: Promise<void>[] = [this.createShadingPipelines(sceneMod, volMod, lightOnlyLayout)];
+
     const resetAllLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.resetAllBGL, this.computeHizBGL],
     });
@@ -1479,41 +1455,41 @@ export class VirtualMeshSceneRenderer {
     const computeLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.computeBGL, this.computeHizBGL],
     });
-    this.resetAllPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-reset-all',
       layout: resetAllLayout,
       compute: { module: resetAllMod, entryPoint: 'reset_scene_all' },
-    });
-    this.resetPhase2AllPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.resetAllPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-reset-phase2-all',
       layout: resetAllLayout,
       compute: { module: resetAllMod, entryPoint: 'reset_scene_phase2_all' },
-    });
-    this.cullAllPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.resetPhase2AllPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-all',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 1 } },
-    });
-    this.cullAllNoHizPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.cullAllPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-all-nohiz',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 0 } },
-    });
+    }).then(pipeline => { this.cullAllNoHizPipeline = pipeline; }));
     this.getLookaheadPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull-lookahead-all',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
     }));
-    this.cullPhase2AllPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-phase2-all',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_phase2_all' },
-    });
-    this.cullShadowAllPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.cullPhase2AllPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-shadow-all',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_shadow_all' },
-    });
+    }).then(pipeline => { this.cullShadowAllPipeline = pipeline; }));
     this.getFallbackCullPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull',
       layout: computeLayout,
@@ -1524,11 +1500,11 @@ export class VirtualMeshSceneRenderer {
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene_phase2' },
     }));
-    this.cullWarmupRequestsPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-cull-warmup-requests',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_warmup_requests' },
-    });
+    }).then(pipeline => { this.cullWarmupRequestsPipeline = pipeline; }));
     this.getFallbackLookaheadPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull-lookahead-requests',
       layout: computeLayout,
@@ -1536,99 +1512,96 @@ export class VirtualMeshSceneRenderer {
     }));
     const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
     const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
-    this.prepareTriCullPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-prepare-tri-cull',
       layout: prepareTriCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull' },
-    });
-    this.prepareTriCullP2Pipeline = device.createComputePipeline({
+    }).then(pipeline => { this.prepareTriCullPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-prepare-tri-cull-p2',
       layout: prepareTriCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'prepare_tri_cull_p2' },
-    });
-    this.triCullPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.prepareTriCullP2Pipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-tri-cull',
       layout: triCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene', constants: { SPEC_ENABLE_TRI_HIZ: 1 } },
-    });
-    this.triCullNoHizPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.triCullPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-tri-cull-nohiz',
       layout: triCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'tri_cull_scene', constants: { SPEC_ENABLE_TRI_HIZ: 0 } },
-    });
-    this.finalizeTriCullPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.triCullNoHizPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-finalize-tri-cull',
       layout: prepareTriCullLayout,
       compute: { module: visTriCullMod, entryPoint: 'finalize_tri_cull' },
-    });
+    }).then(pipeline => { this.finalizeTriCullPipeline = pipeline; }));
 
-    this.hizMip0Pipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-hiz-mip0',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
       compute: { module: hizMod, entryPoint: 'build_mip0' },
-    });
-    this.hizMip0_4Pipeline = device.createComputePipeline({
+    }).then(pipeline => { this.hizMip0Pipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-hiz-mip0-4',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0_4BGL] }),
       compute: { module: hizMod, entryPoint: 'build_mip0_4' },
-    });
-    this.hizReducePipeline = device.createComputePipeline({
+    }).then(pipeline => { this.hizMip0_4Pipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-hiz-reduce',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
       compute: { module: hizMod, entryPoint: 'reduce_mip' },
-    });
-    this.hizReduce4Pipeline = device.createComputePipeline({
+    }).then(pipeline => { this.hizReducePipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-hiz-reduce4',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
       compute: { module: hizMod, entryPoint: 'reduce_mip4' },
-    });
+    }).then(pipeline => { this.hizReduce4Pipeline = pipeline; }));
 
-    this.gtaoDepthPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-gtao-depth',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoDepthBGL] }),
       compute: { module: gtaoMod, entryPoint: 'build_gtao_depth' },
-    });
-    this.gtaoComputePipeline = device.createComputePipeline({
+    }).then(pipeline => { this.gtaoDepthPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-gtao-compute',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoComputeBGL] }),
       compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
-    });
+    }).then(pipeline => { this.gtaoComputePipeline = pipeline; }));
     const gtaoBlurLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBlurBGL] });
-    this.gtaoBlurHPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-gtao-blur-h',
       layout: gtaoBlurLayout,
       compute: { module: gtaoMod, entryPoint: 'blur_gtao', constants: { SPEC_BLUR_H: 1 } },
-    });
-    this.gtaoBlurVPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.gtaoBlurHPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-gtao-blur-v',
       layout: gtaoBlurLayout,
       compute: { module: gtaoMod, entryPoint: 'blur_gtao', constants: { SPEC_BLUR_H: 0 } },
-    });
+    }).then(pipeline => { this.gtaoBlurVPipeline = pipeline; }));
 
     const visClassifyLayout = device.createPipelineLayout({ bindGroupLayouts: [this.visClassifyBGL] });
-    this.visResetTilesPipeline = device.createComputePipeline({
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-vis-reset-tiles',
       layout: visClassifyLayout,
       compute: { module: visClassifyMod, entryPoint: 'reset_vis_tiles' },
-    });
-    this.visClassifyTilesPipeline = device.createComputePipeline({
+    }).then(pipeline => { this.visResetTilesPipeline = pipeline; }));
+    pending.push(device.createComputePipelineAsync({
       label: 'vgm-scene-vis-classify-tiles',
       layout: visClassifyLayout,
       compute: { module: visClassifyMod, entryPoint: 'classify_vis_tiles' },
-    });
+    }).then(pipeline => { this.visClassifyTilesPipeline = pipeline; }));
 
     // --- Render Pipelines ---
     const depthAssetLayout = device.createPipelineLayout({ bindGroupLayouts: [this.depthAssetBGL] });
     const mainAssetLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.assetRenderBGL, this.lightBGL],
     });
-    const lightOnlyLayout = device.createPipelineLayout({
-      bindGroupLayouts: [this.emptyBGL, this.lightBGL],
-    });
 
     // Single unified shadow & VisBuffer pipelines: bucket offset encoded via core WebGPU 1.0 firstVertex (0/512/1024)!
     // Eliminates 44 pipeline switches per frame in visPass while keeping front-to-back asset Early-Z order!
-    this.shadowDepthPipeline = device.createRenderPipeline({
+    pending.push(device.createRenderPipelineAsync({
       label: 'vgm-scene-shadow-depth',
       layout: depthAssetLayout,
       vertex: { module: sceneMod, entryPoint: 'vs_scene_depth' },
@@ -1640,9 +1613,9 @@ export class VirtualMeshSceneRenderer {
         depthBias: 2,
         depthBiasSlopeScale: 2.2,
       },
-    });
+    }).then(pipeline => { this.shadowDepthPipeline = pipeline; }));
 
-    this.visMeshPipeline = device.createRenderPipeline({
+    pending.push(device.createRenderPipelineAsync({
       label: 'vgm-scene-visbuffer-mesh',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.visDrawBGL] }),
       vertex: { module: sceneMod, entryPoint: 'vs_scene_vis' },
@@ -1657,9 +1630,9 @@ export class VirtualMeshSceneRenderer {
         depthWriteEnabled: true,
         depthCompare: 'less',
       },
-    });
+    }).then(pipeline => { this.visMeshPipeline = pipeline; }));
 
-    this.prezFloorPipeline = device.createRenderPipeline({
+    pending.push(device.createRenderPipelineAsync({
       label: 'vgm-scene-prez-floor',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.emptyBGL, this.floorDepthBGL] }),
       vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
@@ -1674,7 +1647,7 @@ export class VirtualMeshSceneRenderer {
         depthWriteEnabled: true,
         depthCompare: 'less',
       },
-    });
+    }).then(pipeline => { this.prezFloorPipeline = pipeline; }));
 
     const makeVisResolvePipeline = (label: string, hasUvs: boolean, debugVis: boolean) =>
       device.createRenderPipeline({
@@ -1696,92 +1669,9 @@ export class VirtualMeshSceneRenderer {
       });
     this.getFallbackUvPipeline = lazyPipeline(() => makeVisResolvePipeline('vgm-scene-vis-tile-resolve-uv', true, false));
     this.getFallbackTriplanarPipeline = lazyPipeline(() => makeVisResolvePipeline('vgm-scene-vis-tile-resolve-tri', false, false));
-    this.visResolveDebugPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-debug', false, true);
+    this.getDebugResolvePipeline = lazyPipeline(() => makeVisResolvePipeline('vgm-scene-vis-tile-resolve-debug', false, true));
 
-    const visResolveAllLayout = device.createPipelineLayout({
-      bindGroupLayouts: [this.visResolveAllBGL, this.lightBGL],
-    });
-    const makeVisResolveAllPipeline = (label: string, hasUvs: boolean) =>
-      device.createRenderPipelineAsync({
-        label,
-        layout: visResolveAllLayout,
-        vertex: {
-          module: sceneMod,
-          entryPoint: 'vs_vis_tile_all',
-          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
-        },
-        fragment: {
-          module: sceneMod,
-          entryPoint: 'fs_vis_tile_all',
-          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
-          targets: [{ format: this.hdrFormat }],
-        },
-        primitive: { topology: 'triangle-list', cullMode: 'none' },
-        depthStencil: {
-          format: 'depth32float',
-          depthWriteEnabled: false,
-          depthCompare: 'always',
-        },
-      });
-    // Compile the active shading paths in parallel with the asset fetches and image decoding.
-    this.prepareShadingPipelines = async () => {
-      [
-        this.visResolveAllUvPipeline,
-        this.visResolveAllTriPipeline,
-        this.mainFloorPipeline,
-        this.skyPipeline,
-        this.volMarchPipeline,
-      ] = await Promise.all([
-        makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-uv', true),
-        makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-tri', false),
-        device.createRenderPipelineAsync({
-          label: 'vgm-scene-main-floor-hdr',
-          layout: lightOnlyLayout,
-          vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
-          fragment: {
-            module: sceneMod,
-            entryPoint: 'fs_scene_floor',
-            constants: { SPEC_PROCEDURAL_FLOOR: this.scene.shaderHooks?.proceduralFloor ? 1 : 0 },
-            targets: [{ format: this.hdrFormat }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil: {
-            format: 'depth32float',
-            depthWriteEnabled: false,
-            depthCompare: 'equal',
-          },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'vgm-scene-sky-hdr',
-          layout: lightOnlyLayout,
-          vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
-          fragment: {
-            module: sceneMod,
-            entryPoint: 'fs_scene_sky',
-            targets: [{ format: this.hdrFormat }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-          depthStencil: {
-            format: 'depth32float',
-            depthWriteEnabled: false,
-            depthCompare: 'equal',
-          },
-        }),
-        device.createRenderPipelineAsync({
-          label: 'vgm-scene-vol-march',
-          layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
-          vertex: { module: volMod, entryPoint: 'vs_vol' },
-          fragment: {
-            module: volMod,
-            entryPoint: 'fs_vol',
-            targets: [{ format: 'r16float' }],
-          },
-          primitive: { topology: 'triangle-list', cullMode: 'none' },
-        }),
-      ]);
-    };
-
-    this.frustumPipeline = device.createRenderPipeline({
+    pending.push(device.createRenderPipelineAsync({
       label: 'vgm-scene-frustum-lines',
       layout: lightOnlyLayout,
       vertex: {
@@ -1813,86 +1703,175 @@ export class VirtualMeshSceneRenderer {
         depthWriteEnabled: false,
         depthCompare: 'equal',
       },
+    }).then(pipeline => { this.frustumPipeline = pipeline; }));
+    // Pre-bake L2-hot 256x256 seamless periodic C2 gradient-noise LUT (rgba8unorm, 256KB — 2x full-rate TMU bilinear!):
+    // .r = val in [0,1] (period=32), .gb = exact zero-bias analytical (dVal/dx, dVal/dy) in [-1.5, +1.5], .a = 2x-freq octave (period=64)
+    const lutSize = 256;
+    const lutData = VirtualMeshSceneRenderer.noiseLutData ??= this.buildPeriodicNoiseLutU8(lutSize, 32, 64);
+    this.noiseLutTex = device.createTexture({
+      label: 'vgm-scene-noise-lut-256',
+      size: { width: lutSize, height: lutSize },
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    device.queue.writeTexture(
+      { texture: this.noiseLutTex },
+      lutData.buffer,
+      { bytesPerRow: lutSize * 4 },
+      { width: lutSize, height: lutSize }
+    );
+    this.noiseLutView = this.noiseLutTex.createView();
+
+    await Promise.all(pending);
   }
 
-  async load(totalBudgetMB = 56): Promise<void> {
-    if (this.loaded) return;
-
-    // Group instances by assetId
-    const byAsset = new Map<string, typeof this.scene.instances>();
-    for (const inst of this.scene.instances) {
-      let arr = byAsset.get(inst.assetId);
-      if (!arr) {
-        arr = [];
-        byAsset.set(inst.assetId, arr);
-      }
-      arr.push(inst);
-    }
-
-    const activeSpecs = this.scene.assets.filter((s) => (byAsset.get(s.id)?.length ?? 0) > 0);
-
-    // Preload all unique texture URLs in parallel (deduplicated; non-UV triplanar assets skip armUrl!)
-    const uniqueUrls = new Set<string>([
-      this.scene.floorDiffUrl,
-      this.scene.floorNorUrl,
-    ]);
-    const keepRawUrls = new Set<string>([
-      this.scene.floorDiffUrl,
-      this.scene.floorNorUrl,
-    ]);
-    const norArmPairs = new Map<string, { norUrl: string; armUrl: string }>();
-    for (const spec of activeSpecs) {
-      uniqueUrls.add(spec.diffUrl);
-      keepRawUrls.add(spec.diffUrl);
-      uniqueUrls.add(spec.norUrl);
-      if (spec.hasUvs) {
-        uniqueUrls.add(spec.armUrl);
-        norArmPairs.set(`norArm|${spec.norUrl}|${spec.armUrl}`, {
-          norUrl: spec.norUrl,
-          armUrl: spec.armUrl,
-        });
-      } else {
-        keepRawUrls.add(spec.norUrl);
-      }
-    }
-
-    // Launch 1-request `world_<id>.wmeta.gz` (WMT1) + 1-request `world_<id>.wtex` (WTX1 AVIF 4:4:4) IN PARALLEL!
-    type LoadedMetaEntry = { spec: VirtualMeshAssetSpec; meta: VgmMetadata; vgsIndex: VgsAssetIndex };
-    const metaPromise: Promise<LoadedMetaEntry[]> = fetchStaticWorldMetas(
-      this.scene.id,
-      activeSpecs.map((s) => s.id),
-      this.scene.metaBundleIds
-    ).then((staticMap) => {
-      const out: LoadedMetaEntry[] = [];
-      for (const spec of activeSpecs) {
-        const loaded = staticMap.get(spec.id);
-        if (loaded) out.push({ spec, meta: loaded.meta, vgsIndex: loaded.vgsIndex });
-      }
-      return out;
+  private async createShadingPipelines(
+    sceneMod: GPUShaderModule,
+    volMod: GPUShaderModule,
+    lightOnlyLayout: GPUPipelineLayout
+  ): Promise<void> {
+    const device = this.device;
+    const visResolveAllLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.visResolveAllBGL, this.lightBGL],
     });
+    const makeVisResolveAllPipeline = (label: string, hasUvs: boolean) =>
+      device.createRenderPipelineAsync({
+        label,
+        layout: visResolveAllLayout,
+        vertex: {
+          module: sceneMod,
+          entryPoint: 'vs_vis_tile_all',
+          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
+        },
+        fragment: {
+          module: sceneMod,
+          entryPoint: 'fs_vis_tile_all',
+          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
+          targets: [{ format: this.hdrFormat }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+        },
+      });
+    [
+      this.visResolveAllUvPipeline,
+      this.visResolveAllTriPipeline,
+      this.mainFloorPipeline,
+      this.skyPipeline,
+      this.volMarchPipeline,
+    ] = await Promise.all([
+      makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-uv', true),
+      makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-tri', false),
+      device.createRenderPipelineAsync({
+        label: 'vgm-scene-main-floor-hdr',
+        layout: lightOnlyLayout,
+        vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
+        fragment: {
+          module: sceneMod,
+          entryPoint: 'fs_scene_floor',
+          constants: { SPEC_PROCEDURAL_FLOOR: this.scene.shaderHooks?.proceduralFloor ? 1 : 0 },
+          targets: [{ format: this.hdrFormat }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'equal',
+        },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'vgm-scene-sky-hdr',
+        layout: lightOnlyLayout,
+        vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
+        fragment: {
+          module: sceneMod,
+          entryPoint: 'fs_scene_sky',
+          targets: [{ format: this.hdrFormat }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'equal',
+        },
+      }),
+      device.createRenderPipelineAsync({
+        label: 'vgm-scene-vol-march',
+        layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
+        vertex: { module: volMod, entryPoint: 'vs_vol' },
+        fragment: {
+          module: volMod,
+          entryPoint: 'fs_vol',
+          targets: [{ format: 'r16float' }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+      }),
+    ]);
+  }
 
-    const texPromise = (async () => {
-      const wtexMap = await fetchStaticWorldTextures(this.scene.id, this.scene.metaBundleIds);
-      if (this.destroyed) return;
-      const urls = Array.from(uniqueUrls);
-      const uploaded: GPUTexture[] = [];
-      const concurrency = wtexMap ? urls.length : 12;
-      let cursor = 0;
-      const runWorker = async () => {
-        while (cursor < urls.length && !this.destroyed) {
-          const url = urls[cursor++];
-          const r = await uploadBaseMipTexture2D(this.device, url, this.texCache, wtexMap?.get(url));
-          if (r.needsMips) uploaded.push(r.tex);
+  load(totalBudgetMB = 56, source?: PreparedSceneSource): Promise<void> {
+    if (this.loaded || this.destroyed) return Promise.resolve();
+    return this.loading ??= this.initializeScene(totalBudgetMB, source ?? prepareSceneSource(this.scene));
+  }
+
+  private async initializeScene(totalBudgetMB: number, source: PreparedSceneSource): Promise<void> {
+    try {
+      await Promise.all([
+        this.loadSceneAssets(totalBudgetMB, source),
+        this.initPipelinesAndSharedResources(),
+      ]);
+    } catch (error) {
+      this.destroy();
+      throw error;
+    } finally {
+      this.loading = undefined;
+    }
+    if (this.destroyed) return;
+    this.loaded = true;
+    this.frameIndex = 0;
+    this.shadowDirty = true;
+    this.steadyStateBytesCount = 0;
+    this.steadyStateBytesIdx = 0;
+  }
+
+  private async loadSceneAssets(totalBudgetMB: number, source: PreparedSceneSource): Promise<void> {
+    await Promise.all([
+      this.loadSceneTextures(source).finally(source.releaseBitmaps),
+      this.loadSceneGeometry(source, totalBudgetMB),
+    ]);
+    if (this.destroyed) return;
+    this.buildUnifiedMaterialArrays(this.groups);
+    for (const group of this.groups) this.bindAssetGroup(group);
+    this.rebuildGlobalVisBindGroups();
+  }
+
+  private async loadSceneTextures(source: PreparedSceneSource): Promise<void> {
+    const { uniqueUrls, keepRawUrls, norArmPairs } = source;
+    const wtexMap = await source.textures;
+    if (this.destroyed) return;
+    const urls = Array.from(uniqueUrls);
+    const uploaded: GPUTexture[] = [];
+    const concurrency = wtexMap ? urls.length : 12;
+    let cursor = 0;
+    const runWorker = async () => {
+      while (cursor < urls.length && !this.destroyed) {
+        const url = urls[cursor++];
+        const r = await uploadBaseMipTexture2D(this.device, url, this.texCache, source.decodeTexture);
+        if (this.destroyed) {
+          r.tex.destroy();
+          this.texCache.delete(url);
+          return;
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, runWorker));
-      if (!this.destroyed && uploaded.length > 0) {
-        generateMipmapsBatchGpu(this.device, uploaded, this.clampSampler);
+        if (r.needsMips) uploaded.push(r.tex);
       }
-    })();
-
-    const [validMetas] = await Promise.all([metaPromise, texPromise, this.prepareShadingPipelines()]);
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, runWorker));
+    if (!this.destroyed && uploaded.length > 0) {
+      generateMipmapsBatchGpu(this.device, uploaded, this.clampSampler);
+    }
     if (this.destroyed) return;
 
     // GPU-pack (nor.xy, arm.rg) into ONE mipmapped rgba8unorm texture per UV material:
@@ -1985,6 +1964,19 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     this.floorDiffTex = this.texCache.get(this.scene.floorDiffUrl)!;
     this.floorNorTex = this.texCache.get(this.scene.floorNorUrl)!;
+  }
+
+  private async loadSceneGeometry(
+    source: PreparedSceneSource,
+    totalBudgetMB: number
+  ): Promise<void> {
+    const staticMap = await source.metadata;
+    if (this.destroyed) return;
+    const { byAsset } = source;
+    const validMetas = source.activeSpecs.flatMap(spec => {
+      const entry = staticMap.get(spec.id);
+      return entry ? [{ spec, ...entry }] : [];
+    });
 
     // Unified 4 KB-granular cross-asset GPU page arena: 100% of VRAM dynamically shared across all assets!
     const arena = new SharedGpuPageArena(this.device, Math.max(8, totalBudgetMB) * 1024 * 1024);
@@ -2475,11 +2467,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           usage: GPUBufferUsage.STORAGE,
         });
 
-        const diffTex = this.texCache.get(spec.diffUrl)!;
-        const norTex = spec.hasUvs
-          ? this.texCache.get(`norArm|${spec.norUrl}|${spec.armUrl}`)!
-          : this.texCache.get(spec.norUrl)!;
-
         const g: SceneAssetGroup = {
           groupIndex,
           globalInstOffset,
@@ -2551,10 +2538,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           maxWgForLod,
           shadowBucketOffsets,
           totalClusterWgX,
-          diffTex,
-          norTex,
-          diffView: diffTex.createView(),
-          norView: norTex.createView(),
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
           lookaheadComputeBG: null as unknown as GPUBindGroup,
@@ -2566,10 +2549,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     });
 
     if (this.destroyed) return;
-    this.buildUnifiedMaterialArrays(loadedGroups);
-    for (const g of loadedGroups) {
-      this.bindAssetGroup(g);
-    }
     this.device.queue.writeBuffer(this.sceneAllClusterMetaBuf!, 0, allClusterMetaU32);
     this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, 0, allInstCpuF32);
     // Upload static legacy shadowDepthAllBG bucket capacity (params0.w = MAX_GLOBAL_SHADOW_VIS_CLUSTERS) ONCE at load!
@@ -2579,7 +2558,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (const g of loadedGroups) {
       this.groupByAssetId.set(g.spec.id, g);
     }
-    this.rebuildGlobalVisBindGroups();
     this.visSortEntries = loadedGroups.map((g) => ({ g, minD: 0, inFrustum: true }));
     this.feedbackRing = new CoalescedFeedbackRing(
       this.device,
@@ -2618,12 +2596,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.totalPages += g.meta.header.totalPages;
       this.maxLodLevel = Math.max(this.maxLodLevel, g.meta.header.maxLodLevel);
     }
-
-    this.loaded = true;
-    this.frameIndex = 0;
-    this.shadowDirty = true;
-    this.steadyStateBytesCount = 0;
-    this.steadyStateBytesIdx = 0;
   }
 
   private buildUnifiedMaterialArrays(loadedGroups: SceneAssetGroup[]): void {
@@ -2641,6 +2613,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.hasAnyTriGroup = false;
     this.lastVisClassifyUnified = -1;
 
+    const materials = loadedGroups.map(group => {
+      const { spec } = group;
+      const diffuse = this.texCache.get(spec.diffUrl)!;
+      const normal = this.texCache.get(spec.hasUvs ? `norArm|${spec.norUrl}|${spec.armUrl}` : spec.norUrl)!;
+      group.diffView = diffuse.createView();
+      group.norView = normal.createView();
+      return { diffuse, normal };
+    });
+
     if (loadedGroups.length === 0 || loadedGroups.length > VIS_TILE_GROUP_SLOTS || !this.sharedArena) {
       return;
     }
@@ -2649,14 +2630,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const uniqueDiffs: GPUTexture[] = [];
     const norLayerMap = new Map<GPUTexture, number>();
     const uniqueNors: GPUTexture[] = [];
-    for (const g of loadedGroups) {
-      if (!diffLayerMap.has(g.diffTex)) {
-        diffLayerMap.set(g.diffTex, uniqueDiffs.length);
-        uniqueDiffs.push(g.diffTex);
+    for (const { diffuse, normal } of materials) {
+      if (!diffLayerMap.has(diffuse)) {
+        diffLayerMap.set(diffuse, uniqueDiffs.length);
+        uniqueDiffs.push(diffuse);
       }
-      if (!norLayerMap.has(g.norTex)) {
-        norLayerMap.set(g.norTex, uniqueNors.length);
-        uniqueNors.push(g.norTex);
+      if (!norLayerMap.has(normal)) {
+        norLayerMap.set(normal, uniqueNors.length);
+        uniqueNors.push(normal);
       }
     }
     const maxLayers = this.device.limits.maxTextureArrayLayers ?? 256;
@@ -2679,8 +2660,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     let maskHi = 0;
     for (const g of loadedGroups) {
       const gi = g.groupIndex;
-      const diffLayer = diffLayerMap.get(g.diffTex)!;
-      const norLayer = norLayerMap.get(g.norTex)!;
+      const diffLayer = diffLayerMap.get(materials[gi].diffuse)!;
+      const norLayer = norLayerMap.get(materials[gi].normal)!;
       const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
       const flags = (g.spec.hasUvs ? 1 : 0) | isPos15 | ((diffLayer & 255) << 8) | ((norLayer & 255) << 16);
       const o = gi * (SCENE_MAT_META_STRIDE / 4);
@@ -3029,8 +3010,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ],
     });
 
-    const diffView = g.diffView;
-    const norView = g.norView;
+    const diffView = g.diffView!;
+    const norView = g.norView!;
 
     g.mainRenderBG = this.device.createBindGroup({
       label: `vgm-scene-rbg-main-${g.spec.id}`,
@@ -4443,8 +4424,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       const installT0 = performance.now();
       const freeBurst = this.sharedArena.freeBlocks >= 512;
       const maxGlobalPages = moved ? (freeBurst ? 192 : 64) : 2048;
-      const cpuBudgetMs = moved ? 0.7 : 16.0;
-      const maxStagedBytes = moved ? 960 * 1024 : 4 * 1024 * 1024;
+      // With free arena blocks, completed downloads can use the full mapped upload
+      // batch. Keep the tighter limit when installation has to search for evictions.
+      const cpuBudgetMs = moved ? (freeBurst ? 1.2 : 0.7) : 16.0;
+      const maxStagedBytes = moved && !freeBurst ? 960 * 1024 : 4 * 1024 * 1024;
       const minGuaranteedPages = moved ? 16 : 256;
       const numGroups = this.groups.length;
       const perAssetPass1Cap = moved ? (freeBurst ? 32 : 12) : 1024;
@@ -4565,13 +4548,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Determine whether this frame will read back telemetry BEFORE cullPass so non-feedback frames
     // skip stat counters & GPU->CPU readback IPC while converging/lookahead frames still run at full 60 Hz!
     const arenaAtCap = (this.sharedArena?.freeBlocks ?? 0) < 16;
-    let anyUnconverged = this.frameIndex < 35 || this.lookaheadDirty;
-    if (!anyUnconverged) {
+    let needsFeedback = moved || this.cameraMovingFrames > 0 || this.frameIndex < 35 || this.lookaheadDirty;
+    if (!needsFeedback) {
       for (let gi = 0; gi < this.groups.length; gi++) {
         const g = this.groups[gi];
         const fb = this.feedbackRing?.getLatest(gi) ?? null;
         if (!g.streaming.isConverged() || (fb !== null && fb.stats.fallbackClusters > 0 && !arenaAtCap)) {
-          anyUnconverged = true;
+          needsFeedback = true;
           break;
         }
       }
@@ -4579,8 +4562,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // A converged snapshot describes the previous view. Read the new demand on
     // the cut/warmup frame and while settling, before throttling steady feedback.
     const waitingHizWarmup = settings.enableOcclusionCulling && !this.prevHizValid;
-    const settling = !moved && this.cameraMovingFrames > 0;
-    const fbInterval = anyUnconverged || waitingHizWarmup || settling ? 1 : moved ? 4 : 16;
+    const fbInterval = needsFeedback || waitingHizWarmup ? 1 : 16;
     const willReadFeedback = this.feedbackRing?.canEncode(this.frameIndex, fbInterval) ?? false;
 
     const useHiZ = settings.enableOcclusionCulling && this.prevHizValid;
@@ -5622,7 +5604,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
       }
     } else {
-      mainPass.setPipeline(this.visResolveDebugPipeline);
+      mainPass.setPipeline(this.getDebugResolvePipeline());
       for (const g of this.groups) {
         if (!groupInFrustum[g.groupIndex]) continue;
         mainPass.setBindGroup(0, g.mainRenderBG);
@@ -5989,6 +5971,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.streamCoord.destroy();
     this.destroyScreenTargets();
@@ -6065,13 +6048,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       tex.destroy();
     }
     this.texCache.clear();
-    this.shadowMapTex.destroy();
-    this.noiseLutTex.destroy();
-    this.frameLightVolBuf.destroy();
-    this.gtaoAllUBuf.destroy();
-    this.visClassifyParamsBuf.destroy();
-    this.triCullParamBuf.destroy();
-    this.frustumVertBuf.destroy();
+    this.shadowMapTex?.destroy();
+    this.noiseLutTex?.destroy();
+    this.frameLightVolBuf?.destroy();
+    this.gtaoAllUBuf?.destroy();
+    this.visClassifyParamsBuf?.destroy();
+    this.triCullParamBuf?.destroy();
+    this.frustumVertBuf?.destroy();
     this.loaded = false;
   }
 }

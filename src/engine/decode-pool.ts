@@ -1,13 +1,16 @@
+import type { VgmMetadata } from './vgm-format.ts';
 import type { Vec3 } from './math.ts';
 import type { DecodedVgmPage } from './meshlet-decoder.ts';
 import type {
   DecodeWorkerRequest,
   DecodeWorkerResponse,
   VgsRangeWorkerResult,
+  WorkerCodebooks,
 } from './decode-worker.ts';
 
 interface WorkerSlot {
   worker: Worker;
+  assets: Set<string>;
   inFlight: number;
   fetchingPages: number;
   decodingPages: number;
@@ -26,6 +29,7 @@ interface PendingJob {
 
 export interface DecodedVgsRangeFetch {
   pages: DecodedVgmPage[];
+  fetchedRange?: ArrayBuffer;
   wireBytes: number;
   rawBytes: number;
   gapPages?: Array<{ pageId: number; raw: Uint8Array }>;
@@ -44,6 +48,7 @@ export interface VgsRangeFetchSpec {
   gapRelOffsets?: Uint32Array;
   gapByteLengths?: Uint32Array;
   preloadedBuf?: ArrayBuffer;
+  retainFetchedRange?: boolean;
   simDelayMs?: number;
   simKbps?: number;
 }
@@ -58,7 +63,8 @@ export class DecodeWorkerPool {
   private jobs = new Map<number, PendingJob>();
   private nextJobId = 1;
   private initialized = false;
-  private vgsRegistered = new Set<string>();
+  private warmupStarted = false;
+  private readonly assets = new Map<string, { codebooks: WorkerCodebooks; ready: Promise<void> }>();
   private resolvedUrlBase = '';
   private resolvedUrlCache = new Map<string, string>();
   readonly available: boolean;
@@ -76,7 +82,7 @@ export class DecodeWorkerPool {
       const worker = new Worker(new URL('./decode-worker.ts', import.meta.url), {
         type: 'module',
       });
-      const slot: WorkerSlot = { worker, inFlight: 0, fetchingPages: 0, decodingPages: 0 };
+      const slot: WorkerSlot = { worker, assets: new Set(), inFlight: 0, fetchingPages: 0, decodingPages: 0 };
       worker.onmessage = (ev: MessageEvent<DecodeWorkerResponse>) => {
         const res = ev.data;
         const job = this.jobs.get(res.jobId);
@@ -120,7 +126,8 @@ export class DecodeWorkerPool {
 
   /** Eagerly spawn & warm up all worker threads during engine init (zero cold-start latency on Wave 1). */
   warmUp(): void {
-    if (!this.available) return;
+    if (!this.available || this.warmupStarted) return;
+    this.warmupStarted = true;
     this.ensureWorkers();
     for (const slot of this.slots) {
       const jobId = this.nextJobId++;
@@ -177,6 +184,12 @@ export class DecodeWorkerPool {
       return Promise.reject(new DOMException('Aborted', 'AbortError'));
     }
     const slot = this.pickLeastBusySlot();
+    if (req.type === 'vgs_init') {
+      slot.assets.add(req.assetId);
+    } else if (req.type === 'vgs_range' && !slot.assets.has(req.assetId)) {
+      req.codebooks = this.assets.get(req.assetId)?.codebooks;
+      if (req.codebooks) slot.assets.add(req.assetId);
+    }
     const jobId = req.jobId;
     slot.inFlight++;
     slot.fetchingPages += pageWeight;
@@ -203,10 +216,16 @@ export class DecodeWorkerPool {
     });
   }
 
-  /**
-   * Broadcast an asset's K static VGS1 rANS codebooks ONCE to all worker threads so every subsequent
-   * HTTP Range fetch decodes directly through pre-built L1 LUTs with zero table rebuilds.
-   */
+  async decodeMetadata(assetId: string, buffer: ArrayBuffer, wireBytes: number): Promise<VgmMetadata> {
+    const result = await this.runJob(
+      { type: 'metadata', jobId: this.nextJobId++, assetId, buffer, wireBytes },
+      1, undefined, undefined, [buffer]
+    );
+    if (result.type !== 'metadata_ok') throw new Error(`Missing decoded metadata for ${assetId}`);
+    return result.meta;
+  }
+
+  /** Validate the codebooks once. Other workers initialize them on their first range for this asset. */
   async registerVgsAsset(
     assetId: string,
     vgsFlags: number,
@@ -214,32 +233,20 @@ export class DecodeWorkerPool {
     codebookBlob: Uint8Array,
     aabbExtent: Vec3
   ): Promise<void> {
-    if (!this.available || this.vgsRegistered.has(assetId)) return;
-    this.ensureWorkers();
-    this.vgsRegistered.add(assetId);
-    const promises: Array<Promise<DecodeWorkerResponse>> = [];
-    for (const slot of this.slots) {
-      const jobId = this.nextJobId++;
-      slot.inFlight++;
-      const copy = new Uint8Array(codebookBlob);
-      const p = new Promise<DecodeWorkerResponse>((resolve, reject) => {
-        this.jobs.set(jobId, { slot, pageWeight: 0, fetched: false, resolve, reject });
-      });
-      slot.worker.postMessage(
-        {
-          type: 'vgs_init',
-          jobId,
-          assetId,
-          vgsFlags,
-          numCodebooks,
-          codebookBlob: copy,
-          aabbExtent,
-        } satisfies DecodeWorkerRequest,
-        [copy.buffer]
-      );
-      promises.push(p);
+    if (!this.available) return;
+    const existing = this.assets.get(assetId);
+    if (existing) return existing.ready;
+    const codebooks = { vgsFlags, numCodebooks, codebookBlob: codebookBlob.slice(), aabbExtent };
+    const ready = this.runJob({ type: 'vgs_init', jobId: this.nextJobId++, assetId, codebooks }, 1)
+      .then(() => {});
+    this.assets.set(assetId, { codebooks, ready });
+    try {
+      await ready;
+    } catch (error) {
+      this.assets.delete(assetId);
+      for (const slot of this.slots) slot.assets.delete(assetId);
+      throw error;
     }
-    await Promise.all(promises);
   }
 
   async fetchAndDecodeVgsRange(
@@ -275,6 +282,7 @@ export class DecodeWorkerPool {
         gapRelOffsets: spec.gapRelOffsets,
         gapByteLengths: spec.gapByteLengths,
         preloadedBuf: spec.preloadedBuf,
+        retainFetchedRange: spec.retainFetchedRange,
         simDelayMs: spec.simDelayMs,
         simKbps: spec.simKbps,
       },
@@ -305,6 +313,7 @@ export class DecodeWorkerPool {
     }
     return {
       pages,
+      fetchedRange: res.fetchedRange,
       wireBytes: res.wireBytes,
       rawBytes: res.rawBytes,
       gapPages,
