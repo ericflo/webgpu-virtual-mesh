@@ -591,6 +591,7 @@ export class VirtualMeshSceneRenderer {
   private tileSampler!: GPUSampler;
   private clampSampler!: GPUSampler;
   private shadowCmpSampler!: GPUSampler;
+  private shadowCmpNearestSampler!: GPUSampler;
   private shadowMapTex!: GPUTexture;
   private shadowMapView!: GPUTextureView;
   private noiseLutTex!: GPUTexture;
@@ -846,6 +847,15 @@ export class VirtualMeshSceneRenderer {
       compare: 'less-equal',
       magFilter: 'linear',
       minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+    // Point-compare sampler for IGN-jittered half-res volumetric raymarch (4x fewer shadow texel fetches!)
+    this.shadowCmpNearestSampler = device.createSampler({
+      label: 'vgm-scene-shadow-cmp-nearest-sampler',
+      compare: 'less-equal',
+      magFilter: 'nearest',
+      minFilter: 'nearest',
       addressModeU: 'clamp-to-edge',
       addressModeV: 'clamp-to-edge',
     });
@@ -1580,7 +1590,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: volMod,
         entryPoint: 'fs_vol',
-        targets: [{ format: this.hdrFormat }],
+        targets: [{ format: 'r16float' }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
@@ -3048,7 +3058,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const volHalfTex = this.device.createTexture({
       label: 'vgm-scene-vol-half',
       size: { width: halfW, height: halfH },
-      format: this.hdrFormat,
+      format: 'r16float',
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
     const volHalfView = volHalfTex.createView();
@@ -3099,7 +3109,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 0, resource: { buffer: this.frameLightVolBuf, offset: LIGHT_UNIFORM_STRIDE, size: VOL_PARAM_BYTES } },
         { binding: 1, resource: depthView },
         { binding: 2, resource: this.shadowMapView },
-        { binding: 3, resource: this.shadowCmpSampler },
+        { binding: 3, resource: this.shadowCmpNearestSampler },
       ],
     });
     const lightBG = this.device.createBindGroup({
@@ -5411,7 +5421,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       recordTs ? querySet : null,
       12,
       13,
-      settings.visMode === 0 ? 1.0 : 0.0
+      settings.visMode === 0 ? 1.0 : 0.0,
+      this.scene.volumetric.beamColor
     );
     if (recordTs && querySet) tsMask |= 64; // bit 6: postprocess [12..13]
 

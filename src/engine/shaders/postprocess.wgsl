@@ -12,6 +12,8 @@ struct PostParams {
   volInvHalfSize: vec2<f32>,
   volStrength: f32,
   pad0: f32,
+  volColorStrength: vec3<f32>,
+  pad1: f32,
 };
 
 @group(0) @binding(0) var<uniform> params: PostParams;
@@ -46,7 +48,7 @@ fn fs_bloom_extract(in: VsOut) -> @location(0) vec4<f32> {
   // Clamp extreme fireflies so bloom stays silky smooth (folds half-res volumetric beams with 0 extra RMW pass!)
   var avg = (c0 + c1 + c2 + c3) * 0.25;
   if (params.volStrength > 0.0) {
-    avg += textureSampleLevel(volTex, linSampler, in.uv, 0.0).rgb * params.volStrength;
+    avg += params.volColorStrength * textureSampleLevel(volTex, linSampler, in.uv, 0.0).r;
   }
   avg = min(avg, vec3<f32>(12.0));
 
@@ -95,13 +97,13 @@ fn fs_tonemap_composite(in: VsOut) -> @location(0) vec4<f32> {
   let bloom = textureSampleLevel(bloomTex, linSampler, in.uv, 0.0).rgb;
   var vol = vec3<f32>(0.0);
   if (params.volStrength > 0.0) {
-    // 2-tap diagonal hardware-bilinear upsample: each tap fetches a 2x2 half-res quad, covering a
-    // smooth 7-texel 3x3 tent with half the full-res texture fetches (-2.4M fetches/frame!).
+    // 2-tap diagonal hardware-bilinear upsample from narrow r16float (2 B/px) volumetric buffer:
+    // each tap fetches a 2x2 half-res scalar quad, covering a smooth 3x3 tent with 2x-4x less DRAM traffic!
     let vdx = params.volInvHalfSize.x * 0.5;
     let vdy = params.volInvHalfSize.y * 0.5;
-    let s0 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx,  vdy), 0.0).rgb;
-    let s1 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx, -vdy), 0.0).rgb;
-    vol = (s0 + s1) * (0.5 * params.volStrength);
+    let s0 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>( vdx,  vdy), 0.0).r;
+    let s1 = textureSampleLevel(volTex, linSampler, in.uv + vec2<f32>(-vdx, -vdy), 0.0).r;
+    vol = params.volColorStrength * ((s0 + s1) * 0.5);
   }
   var col = max(hdr.rgb, vec3<f32>(0.0)) + vol + bloom * params.bloomIntensity;
 

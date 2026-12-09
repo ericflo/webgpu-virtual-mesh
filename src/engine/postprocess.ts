@@ -1,6 +1,6 @@
 import postprocessWgsl from './shaders/postprocess.wgsl?raw';
 
-const POST_PARAM_BYTES = 48; // 12 floats exact
+const POST_PARAM_BYTES = 64; // 16 floats exact (includes volColorStrength RGB for narrow r16float volTex!)
 const POST_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced uniform buffer!
 const CLEAR_BLACK: GPUColorDict = { r: 0, g: 0, b: 0, a: 1 };
 
@@ -58,6 +58,9 @@ export class HdrPostProcessor {
   private lastExposure = Number.NaN;
   private lastBloomIntensity = Number.NaN;
   private lastVolStrength = Number.NaN;
+  private lastVolBeamR = Number.NaN;
+  private lastVolBeamG = Number.NaN;
+  private lastVolBeamB = Number.NaN;
 
   // Reusable zero-GC render-pass descriptors & attachments
   private readonly extColorAtt: GPURenderPassColorAttachment = {
@@ -294,7 +297,10 @@ export class HdrPostProcessor {
     dy: number,
     invHalfW: number,
     invHalfH: number,
-    vStr: number
+    vStr: number,
+    vR = 1,
+    vG = 1,
+    vB = 1
   ): void {
     const f = this.allF32;
     const o = slot * (POST_PARAM_STRIDE >>> 2);
@@ -310,6 +316,10 @@ export class HdrPostProcessor {
     f[o + 9] = invHalfH;
     f[o + 10] = vStr;
     f[o + 11] = 0;
+    f[o + 12] = vR * vStr;
+    f[o + 13] = vG * vStr;
+    f[o + 14] = vB * vStr;
+    f[o + 15] = 0;
   }
 
   encodePostProcess(
@@ -321,13 +331,17 @@ export class HdrPostProcessor {
     querySet: GPUQuerySet | null = null,
     tsBeginIdx = -1,
     tsEndIdx = -1,
-    volStrength = 0.0
+    volStrength = 0.0,
+    volBeamColor?: readonly [number, number, number]
   ): void {
     const t = this.targets;
     if (!t) return;
     const recordTs = querySet !== null && tsBeginIdx >= 0 && tsEndIdx >= 0;
     const visFlag = visMode > 0 ? 1 : 0;
     const effVol = visFlag === 0 ? volStrength : 0.0;
+    const vR = volBeamColor ? volBeamColor[0] : 1.0;
+    const vG = volBeamColor ? volBeamColor[1] : 1.0;
+    const vB = volBeamColor ? volBeamColor[2] : 1.0;
 
     if (
       !this.uniformsValid ||
@@ -336,7 +350,10 @@ export class HdrPostProcessor {
       this.lastVisFlag !== visFlag ||
       this.lastExposure !== exposure ||
       this.lastBloomIntensity !== bloomIntensity ||
-      this.lastVolStrength !== effVol
+      this.lastVolStrength !== effVol ||
+      this.lastVolBeamR !== vR ||
+      this.lastVolBeamG !== vG ||
+      this.lastVolBeamB !== vB
     ) {
       const invW = 1 / t.width;
       const invH = 1 / t.height;
@@ -344,10 +361,10 @@ export class HdrPostProcessor {
       const invHalfH = 1 / t.halfH;
       const invQtrW = 1 / t.qtrW;
       const invQtrH = 1 / t.qtrH;
-      this.writeUniformSlot(0, invW, invH, 1.05, bloomIntensity, exposure, 0, 0, 0, invHalfW, invHalfH, effVol);
+      this.writeUniformSlot(0, invW, invH, 1.05, bloomIntensity, exposure, 0, 0, 0, invHalfW, invHalfH, effVol, vR, vG, vB);
       this.writeUniformSlot(1, invHalfW, invHalfH, 1.05, bloomIntensity, exposure, 0, 1.0, 0.0, invHalfW, invHalfH, 0);
       this.writeUniformSlot(2, invQtrW, invQtrH, 1.05, bloomIntensity, exposure, 0, 0.0, 1.0, invHalfW, invHalfH, 0);
-      this.writeUniformSlot(3, invW, invH, 1.05, bloomIntensity, exposure, visFlag, 0, 0, invHalfW, invHalfH, effVol);
+      this.writeUniformSlot(3, invW, invH, 1.05, bloomIntensity, exposure, visFlag, 0, 0, invHalfW, invHalfH, effVol, vR, vG, vB);
       this.device.queue.writeBuffer(this.allU, 0, this.allF32);
       this.uniformsValid = true;
       this.lastW = t.width;
@@ -356,6 +373,9 @@ export class HdrPostProcessor {
       this.lastExposure = exposure;
       this.lastBloomIntensity = bloomIntensity;
       this.lastVolStrength = effVol;
+      this.lastVolBeamR = vR;
+      this.lastVolBeamG = vG;
+      this.lastVolBeamB = vB;
     }
 
     if (visFlag === 0) {

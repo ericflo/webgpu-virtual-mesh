@@ -45,7 +45,8 @@ fn ign(p: vec2<f32>) -> f32 {
 fn henyeyGreenstein(cosTheta: f32, g: f32) -> f32 {
   let g2 = g * g;
   let denom = max(1.0 + g2 - 2.0 * g * cosTheta, 0.05);
-  return (1.0 - g2) / (4.0 * 3.14159265 * denom * sqrt(denom));
+  let invSqrtD = inverseSqrt(denom);
+  return (1.0 - g2) * (0.25 / 3.14159265) * (invSqrtD * invSqrtD * invSqrtD);
 }
 
 @fragment
@@ -115,8 +116,8 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let wStep3 = wStep * 3.0;
   let wStep4 = wStep * 4.0;
   var accum = 0.0;
-  // 4-wide unrolled parallel shadow-fetch loop: keeps 4 shadowMapTex taps in flight per iteration
-  // before branching on lit0..lit3, maximizing texture MLP across Ampere & mobile GPUs!
+  // 4-wide unrolled parallel shadow-fetch loop: keeps 4 shadowMapTex taps in flight per iteration,
+  // skipping all 4 density calls in 1 branch when fully shadowed and pipelining branchlessly when sunlit!
   var i: i32 = iStart;
   while (i + 3 <= iEnd) {
     let suv1 = suvPos + uvDir;
@@ -126,10 +127,12 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
     let lit1 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv1.xy, suv1.z);
     let lit2 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv2.xy, suv2.z);
     let lit3 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv3.xy, suv3.z);
-    if (lit0 > 0.001) { accum += lit0 * evalVolumetricZoneDensity(wp); }
-    if (lit1 > 0.001) { accum += lit1 * evalVolumetricZoneDensity(wp + wStep); }
-    if (lit2 > 0.001) { accum += lit2 * evalVolumetricZoneDensity(wp + wStep2); }
-    if (lit3 > 0.001) { accum += lit3 * evalVolumetricZoneDensity(wp + wStep3); }
+    if (lit0 + lit1 + lit2 + lit3 > 0.001) {
+      accum += lit0 * evalVolumetricZoneDensity(wp)
+             + lit1 * evalVolumetricZoneDensity(wp + wStep)
+             + lit2 * evalVolumetricZoneDensity(wp + wStep2)
+             + lit3 * evalVolumetricZoneDensity(wp + wStep3);
+    }
     suvPos += uvDir4;
     wp += wStep4;
     i += 4;
@@ -138,8 +141,10 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
     let suv1 = suvPos + uvDir;
     let lit0 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suvPos.xy, suvPos.z);
     let lit1 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, suv1.xy, suv1.z);
-    if (lit0 > 0.001) { accum += lit0 * evalVolumetricZoneDensity(wp); }
-    if (lit1 > 0.001) { accum += lit1 * evalVolumetricZoneDensity(wp + wStep); }
+    if (lit0 + lit1 > 0.001) {
+      accum += lit0 * evalVolumetricZoneDensity(wp)
+             + lit1 * evalVolumetricZoneDensity(wp + wStep);
+    }
     suvPos += uvDir2;
     wp += wStep2;
     i += 2;
@@ -149,7 +154,7 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
     if (lit > 0.001) { accum += lit * evalVolumetricZoneDensity(wp); }
   }
 
+  // Output scalar scattering strength into narrow r16float (2 B/px; beamColor RGB applied in postprocess!)
   let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w;
-  let beamCol = vp.beamColorAndParam.xyz * min(beamStrength, 1.15);
-  return vec4<f32>(beamCol, 1.0);
+  return vec4<f32>(min(beamStrength, 1.15), 0.0, 0.0, 1.0);
 }
