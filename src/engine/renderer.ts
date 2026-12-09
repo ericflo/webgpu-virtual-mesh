@@ -1279,9 +1279,7 @@ export class VirtualMeshRenderer {
       this.submitSingleCmd[0] = null as unknown as GPUCommandBuffer;
       this.frameIndex = res.frameIndex;
 
-      if (res.pendingFeedbackSlot >= 0) {
-        this.sceneRenderer.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
-      }
+      this.sceneRenderer.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
       if (recordTs && res.tsMask !== 0) {
         this.readTimestampSlotAsync(querySlotIdx, false, true, res.tsMask);
       }
@@ -1799,7 +1797,8 @@ export class VirtualMeshRenderer {
     const runPhase2 = doTwoPhaseHiZ && !capCameraMatches;
 
     this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
-    const reuseCut = capCameraMatches && this.canReuseStudioCut(activePool);
+    const stableCut = referenceMode || capCameraMatches;
+    const reuseCut = stableCut && this.canReuseStudioCut(activePool);
     // Captures share the live renderer's indirect and visible-cluster buffers.
     if (!reuseCut) this.steadyCutPool = null;
 
@@ -1984,6 +1983,10 @@ export class VirtualMeshRenderer {
     }
 
     this.device.queue.submit([encoder.finish()]);
+    if (stableCut) {
+      this.steadyCutPool = activePool;
+      this.steadyCutRevision = activePool.tableRevision;
+    }
 
     await Promise.all([
       readPixelsBuf.mapAsync(GPUMapMode.READ),

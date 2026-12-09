@@ -5732,7 +5732,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     return resOut;
   }
 
+  /** Call after submitting a frame, including frames without a feedback slot. */
   beginFeedbackReadbacks(slotIdx: number, submittedFrame: number): void {
+    this.sharedArena?.recycleSubmittedUploads();
     if (slotIdx < 0 || !this.feedbackRing) return;
     // Single-IPC two-phase coalesced frame feedback:
     //   1 single mapAsync/unmap across ALL assets -> Phase 1 updates pageLastUsed + collects protected ancestor
