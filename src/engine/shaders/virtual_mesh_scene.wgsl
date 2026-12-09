@@ -1581,14 +1581,45 @@ fn sampleNoiseFbm2(p: vec2<f32>) -> f32 {
   return s.r * 0.67 + s.a * 0.33;
 }
 
-// L0-resident 16x16 screen-tile geometry-occupancy bitmask (~516B at 1477x682):
+// L0-resident 16x16 screen-tile geometry-occupancy bitmask (~548B at 1477x682):
 // returns true iff the 16x16 screen tile containing `px` has >= 1 virtual-mesh VisBuffer pixel!
-fn visTileHasGeometry(px: vec2<i32>, vpSize: vec2<f32>) -> bool {
-  let occW = (u32(vpSize.x) + 15u) >> 4u;
-  let occRowWords = (occW + 31u) >> 5u;
+fn visTileHasGeometryFast(px: vec2<i32>, occRowWords: u32) -> bool {
   let ox = u32(px.x) >> 4u;
   let oy = u32(px.y) >> 4u;
   return ((visTileOcc[oy * occRowWords + (ox >> 5u)] >> (ox & 31u)) & 1u) != 0u;
+}
+
+fn visTileHasGeometry(px: vec2<i32>, vpSize: vec2<f32>) -> bool {
+  let occW = (u32(vpSize.x) + 15u) >> 4u;
+  let occRowWords = (occW + 31u) >> 5u;
+  return visTileHasGeometryFast(px, occRowWords);
+}
+
+// O(1) L0-cached scalar lower-bound screen Y (in pixels) of all virtual-mesh VisBuffer pixels!
+// Returns 0.0 when no virtual-mesh geometry is visible, or (maxGeomTileY + 1) * 16.0.
+fn visMaxGeomPxY(occRowWords: u32, occH: u32) -> f32 {
+  return f32(visTileOcc[occH * occRowWords + 8u] << 4u);
+}
+
+// O(1) L0-cached row-summary bitmask test: returns true iff ANY 16x16 tile in rows [oyMin..oyMax] has geometry!
+fn visRowsHaveGeometry(oyMinIn: u32, oyMaxIn: u32, occRowWords: u32, occH: u32) -> bool {
+  if (oyMaxIn >= 256u) { return true; }
+  let oyMin = min(oyMinIn, occH - 1u);
+  let oyMax = min(oyMaxIn, occH - 1u);
+  if (oyMin > oyMax) { return false; }
+  let rowBase = occH * occRowWords;
+  let rw0 = oyMin >> 5u;
+  let rw1 = oyMax >> 5u;
+  let rLo = 0xFFFFFFFFu << (oyMin & 31u);
+  let rHi = 0xFFFFFFFFu >> (31u - (oyMax & 31u));
+  if (rw0 == rw1) {
+    return (visTileOcc[rowBase + rw0] & rLo & rHi) != 0u;
+  }
+  var hit = (visTileOcc[rowBase + rw0] & rLo) | (visTileOcc[rowBase + rw1] & rHi);
+  for (var rw = rw0 + 1u; rw < rw1; rw = rw + 1u) {
+    hit |= visTileOcc[rowBase + rw];
+  }
+  return hit != 0u;
 }
 
 fn fbm2(pIn: vec2<f32>) -> f32 {

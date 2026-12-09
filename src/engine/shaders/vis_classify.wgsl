@@ -71,10 +71,16 @@ fn classify_vis_tiles(
       let tMask = atomicLoad(&wgAssetMask[0u]);
       if (tMask != 0u) {
         let occW = (dims.x + 15u) >> 4u;
+        let occH = (dims.y + 15u) >> 4u;
         let occRowWords = (occW + 31u) >> 5u;
         let ox = wid.x >> 1u;
         let oy = wid.y >> 1u;
         atomicOr(&tileOccBits[oy * occRowWords + (ox >> 5u)], 1u << (ox & 31u));
+        let rowBase = occH * occRowWords;
+        if (oy < 256u) {
+          atomicOr(&tileOccBits[rowBase + (oy >> 5u)], 1u << (oy & 31u));
+        }
+        atomicMax(&tileOccBits[rowBase + 8u], oy + 1u);
 
         let tilesX = (dims.x + 7u) >> 3u;
         let tilesY = (dims.y + 7u) >> 3u;
@@ -102,10 +108,16 @@ fn classify_vis_tiles(
   let m1 = atomicLoad(&wgAssetMask[1u]);
   if (lidx == 0u && (m0 | m1) != 0u) {
     let occW = (dims.x + 15u) >> 4u;
+    let occH = (dims.y + 15u) >> 4u;
     let occRowWords = (occW + 31u) >> 5u;
     let ox = wid.x >> 1u;
     let oy = wid.y >> 1u;
     atomicOr(&tileOccBits[oy * occRowWords + (ox >> 5u)], 1u << (ox & 31u));
+    let rowBase = occH * occRowWords;
+    if (oy < 256u) {
+      atomicOr(&tileOccBits[rowBase + (oy >> 5u)], 1u << (oy & 31u));
+    }
+    atomicMax(&tileOccBits[rowBase + 8u], oy + 1u);
   }
 
   let mask = select(m0, m1, lidx >= 32u);

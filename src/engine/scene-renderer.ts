@@ -2835,7 +2835,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     const occRowWords = Math.max(1, (occTilesX + 31) >>> 5);
     const visTileOccBuf = this.device.createBuffer({
       label: 'vgm-scene-vis-tile-occ',
-      size: Math.max(4, occRowWords * occTilesY * 4),
+      // 16x16 tile bitmask + 8 u32s (256-bit) per-row occupancy summary + 1 u32 maxGeomRowY at tail!
+      size: Math.max(40, (occRowWords * occTilesY + 9) * 4),
       usage: GPUBufferUsage.STORAGE,
     });
     const visClassifyBG = this.device.createBindGroup({

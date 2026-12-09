@@ -156,29 +156,49 @@ fn compute_gtao(
   let tx1 = min(wid.x + radTiles, occW - 1u);
   let ty0 = select(0u, wid.y - radTiles, wid.y > radTiles);
   let ty1 = min(wid.y + radTiles, occH - 1u);
-  let w0 = tx0 >> 5u;
-  let w1 = tx1 >> 5u;
-  let loMask = 0xFFFFFFFFu << (tx0 & 31u);
-  let hiMask = 0xFFFFFFFFu >> (31u - (tx1 & 31u));
-  var anyMeshInBox = false;
-  if (w0 == w1) {
-    let m = loMask & hiMask;
-    for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
-      if ((tileOccBits[ry * occRowWords + w0] & m) != 0u) {
-        anyMeshInBox = true;
-        break;
+  // O(1) row-summary bitmask early-out: skips the entire 2D tile box scan on empty open-sky & open-ocean rows!
+  var anyRowMesh = ty1 >= 256u;
+  if (!anyRowMesh) {
+    let rowBase = occH * occRowWords;
+    let rrw0 = ty0 >> 5u;
+    let rrw1 = ty1 >> 5u;
+    let rLo = 0xFFFFFFFFu << (ty0 & 31u);
+    let rHi = 0xFFFFFFFFu >> (31u - (ty1 & 31u));
+    if (rrw0 == rrw1) {
+      anyRowMesh = (tileOccBits[rowBase + rrw0] & rLo & rHi) != 0u;
+    } else {
+      var rHit = (tileOccBits[rowBase + rrw0] & rLo) | (tileOccBits[rowBase + rrw1] & rHi);
+      for (var rw = rrw0 + 1u; rw < rrw1; rw = rw + 1u) {
+        rHit |= tileOccBits[rowBase + rw];
       }
+      anyRowMesh = rHit != 0u;
     }
-  } else {
-    for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
-      let rBase = ry * occRowWords;
-      var hit = (tileOccBits[rBase + w0] & loMask) | (tileOccBits[rBase + w1] & hiMask);
-      for (var rw = w0 + 1u; rw < w1; rw = rw + 1u) {
-        hit |= tileOccBits[rBase + rw];
+  }
+  var anyMeshInBox = false;
+  if (anyRowMesh) {
+    let w0 = tx0 >> 5u;
+    let w1 = tx1 >> 5u;
+    let loMask = 0xFFFFFFFFu << (tx0 & 31u);
+    let hiMask = 0xFFFFFFFFu >> (31u - (tx1 & 31u));
+    if (w0 == w1) {
+      let m = loMask & hiMask;
+      for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
+        if ((tileOccBits[ry * occRowWords + w0] & m) != 0u) {
+          anyMeshInBox = true;
+          break;
+        }
       }
-      if (hit != 0u) {
-        anyMeshInBox = true;
-        break;
+    } else {
+      for (var ry = ty0; ry <= ty1; ry = ry + 1u) {
+        let rBase = ry * occRowWords;
+        var hit = (tileOccBits[rBase + w0] & loMask) | (tileOccBits[rBase + w1] & hiMask);
+        for (var rw = w0 + 1u; rw < w1; rw = rw + 1u) {
+          hit |= tileOccBits[rBase + rw];
+        }
+        if (hit != 0u) {
+          anyMeshInBox = true;
+          break;
+        }
       }
     }
   }
