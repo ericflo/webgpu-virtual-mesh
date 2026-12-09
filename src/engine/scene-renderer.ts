@@ -1217,6 +1217,7 @@ export class VirtualMeshSceneRenderer {
       fragment: {
         module: sceneMod,
         entryPoint: 'fs_scene_floor',
+        constants: { SPEC_PROCEDURAL_FLOOR: this.scene.shaderHooks?.proceduralFloor ? 1 : 0 },
         targets: [{ format: this.hdrFormat }],
       },
       primitive: { topology: 'triangle-list', cullMode: 'none' },

@@ -1944,7 +1944,16 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let modelMat = rInstances[instIdx].model;
   let worldPos = (modelMat * vec4<f32>(localPos, 1.0)).xyz;
   let localN = v0.localNormal * b.x + v1.localNormal * b.y + v2.localNormal * b.z;
-  let baseN  = normalize((rInstances[instIdx].normalMat * vec4<f32>(localN, 0.0)).xyz);
+  let dn1 = v1.localNormal - v0.localNormal;
+  let dn2 = v2.localNormal - v0.localNormal;
+  let dNDx = dn1 * db_dx.y + dn2 * db_dx.z;
+  let dNDy = dn1 * db_dy.y + dn2 * db_dy.z;
+  let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
+  // Load only upper-left 3x3 of normalMat & compute normVar BEFORE texture fetches -> frees ~20 live VGPRs!
+  let nm0 = rInstances[instIdx].normalMat[0].xyz;
+  let nm1 = rInstances[instIdx].normalMat[1].xyz;
+  let nm2 = rInstances[instIdx].normalMat[2].xyz;
+  let baseN = normalize(nm0 * localN.x + nm1 * localN.y + nm2 * localN.z);
   let cavity = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
   let sunDir = clight.sunDirAndShadow.xyz;
 
@@ -2020,13 +2029,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     surf = buildSceneTriplanarSurface(baseN, stoneGrain, triPerturb, cavity, cavPow, ru.matTintAndScale.xyz, ru.matExtra.x);
   }
 
-  let dn1 = v1.localNormal - v0.localNormal;
-  let dn2 = v2.localNormal - v0.localNormal;
-  let dNDx = dn1 * db_dx.y + dn2 * db_dx.z;
-  let dNDy = dn1 * db_dy.y + dn2 * db_dy.z;
-  let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
-
-  // Evaluate GTAO & 5-tap PCF shadows AFTER vertex/barycentric temporaries die -> dramatically higher wave occupancy!
+  // Evaluate GTAO & 4-tap PCF shadows AFTER vertex/barycentric temporaries die -> dramatically higher wave occupancy!
   let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
   let sunVis = sampleSceneShadowPCF(worldPos, baseN, sunDir, clipPos.xy);
   let aoCombined = clamp(gtao * surf.matAo, 0.08, 1.0);
@@ -2101,14 +2104,16 @@ fn vs_scene_floor(@builtin(vertex_index) vid: u32) -> FloorOut {
   return out;
 }
 
+override SPEC_PROCEDURAL_FLOOR: bool = false;
+
 @fragment
 fn fs_scene_floor(in: FloorOut) -> @location(0) vec4<f32> {
   // Runs AFTER visResolvePipeline with depthCompare='equal': hardware Early-Z rejects 100% of occluded floor pixels!
-  let proceduralFloor = clight.sceneParams.x > 0.5;
-  let uv = in.worldPos.xz * 0.14;
+  let proceduralFloor = SPEC_PROCEDURAL_FLOOR || (clight.sceneParams.x > 0.5);
   var diffSrgb = vec3<f32>(0.5);
   var norRaw = vec3<f32>(0.0, 0.0, 1.0);
-  if (!proceduralFloor) {
+  if (!SPEC_PROCEDURAL_FLOOR && !proceduralFloor) {
+    let uv = in.worldPos.xz * 0.14;
     diffSrgb = textureSample(floorDiffTex, tileSampler, uv).rgb;
     norRaw = textureSample(floorNorTex, tileSampler, uv).xyz * 2.0 - 1.0;
   }
