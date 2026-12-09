@@ -1,6 +1,8 @@
-// Screen-Space Horizon-Based Ground-Truth Ambient Occlusion (XeGTAO 2-Mip Linear Depth + LDS Bilateral Denoiser)
+// Screen-Space Horizon-Based Ground-Truth Ambient Occlusion (XeGTAO 2-Mip Linear Depth + Specialized 2D LDS Bilateral Denoiser)
 // Pre-linearizes full-res depth into a compact 2-mip half-res r32float pyramid (4x-16x smaller cache footprint,
-// ZERO per-tap unprojection divisions inside the 24-tap horizon march!) + LDS separable bilateral blur.
+// ZERO per-tap unprojection divisions inside the 24-tap horizon march!) + compile-time specialized H/V LDS bilateral blur.
+
+override SPEC_BLUR_H: bool = true;
 
 struct GtaoParams {
   invProj: mat4x4<f32>,
@@ -22,17 +24,16 @@ fn ign(p: vec2<f32>) -> f32 {
 }
 
 // Pack linear view depth [0..256m] with 16-bit sqrt-space precision into .gb of rgba8unorm
-// (0.5mm precision at 1m, 7mm at 200m; ZERO log2/exp2 SFU ops in blur_gtao!)
+// (0.5mm precision at 1m, 7mm at 200m; ZERO log2/exp2/round ops in blur_gtao!)
 fn packDepth16(z: f32) -> vec2<f32> {
   let norm = sqrt(clamp(z * (1.0 / 256.0), 0.0, 1.0));
   let q = u32(round(norm * 65535.0));
   return vec2<f32>(f32(q >> 8u) * (1.0 / 255.0), f32(q & 255u) * (1.0 / 255.0));
 }
 
+// Exact algebraic cancellation of 255.0: (gb.x*255*256 + gb.y*255) / 65535 == gb.x*(256/257) + gb.y*(1/257)
 fn unpackDepth16(gb: vec2<f32>) -> f32 {
-  let hi = round(gb.x * 255.0);
-  let lo = round(gb.y * 255.0);
-  let s = (hi * 256.0 + lo) * (1.0 / 65535.0);
+  let s = dot(gb, vec2<f32>(256.0 / 257.0, 1.0 / 257.0));
   return s * s * 256.0;
 }
 
@@ -62,29 +63,30 @@ fn build_gtao_depth(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 var<workgroup> smDepth: array<f32, 100>;
-var<workgroup> smMinZBits: atomic<u32>;
+var<workgroup> smInvMinZBits: atomic<u32>;
 
 fn evalHorizonTap(
   px: vec2<f32>,
-  limF: vec2<f32>,
+  limU: vec2<u32>,
   mip: i32,
   sampleNdc: vec2<f32>,
   P: vec3<f32>,
   N: vec3<f32>,
-  maxR2: f32,
+  falloffR2: f32,
   invFalloffR2: f32,
   curMax: f32
 ) -> f32 {
-  if (px.x >= 0.0 && px.x < limF.x && px.y >= 0.0 && px.y < limF.y) {
-    let sz = textureLoad(halfDepthTex, vec2<i32>(px), mip).r;
+  let ipx = vec2<i32>(px);
+  if (u32(ipx.x) < limU.x && u32(ipx.y) < limU.y) {
+    let sz = textureLoad(halfDepthTex, ipx, mip).r;
     if (sz < 60000.0) {
       let diff = vec3<f32>(sampleNdc * sz, -sz) - P;
       let d2 = dot(diff, diff);
-      if (d2 > 0.0004 && d2 < maxR2) {
+      if (d2 > 0.0004 && d2 < falloffR2) {
         let nd = dot(diff, N);
         if (nd > 0.0) {
           let sinH = nd * inverseSqrt(d2);
-          return max(curMax, max(sinH - 0.14, 0.0) * clamp(1.0 - d2 * invFalloffR2, 0.0, 1.0));
+          return max(curMax, max(sinH - 0.14, 0.0) * (1.0 - d2 * invFalloffR2));
         }
       }
     }
@@ -92,8 +94,8 @@ fn evalHorizonTap(
   return curMax;
 }
 
-// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (LDS 10x10 normal preload, wave-uniform far-tile &
-// bit-exact open-floor/sky tile-occupancy skip, hoisted step fractions, constant-mip unrolled taps!)
+// Pass 4b: 2-Mip Linear-Depth Horizon March GTAO (1-barrier LDS 10x10 normal preload, wave-uniform far-tile &
+// bit-exact open-floor/sky tile-occupancy skip, exact falloffR2 cutoff, hoisted step fractions, unrolled taps!)
 @compute @workgroup_size(8, 8)
 fn compute_gtao(
   @builtin(global_invocation_id) gid: vec3<u32>,
@@ -101,11 +103,6 @@ fn compute_gtao(
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   let tIdx = lid.y * 8u + lid.x;
-  if (tIdx == 0u) {
-    atomicStore(&smMinZBits, 0x7F7FFFFFu);
-  }
-  workgroupBarrier();
-
   let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
   let maxC = aoSize - vec2<i32>(1);
   let radiusM = params.aoConfig.x;
@@ -127,8 +124,9 @@ fn compute_gtao(
     smDepth[idx1] = dLoad1;
     localMinZ = min(localMinZ, max(dLoad1, 0.0));
   }
+  // WGSL guarantees zero-init of smInvMinZBits -> inverted atomicMax eliminates the redundant init barrier!
   if (localMinZ < maxAoDist) {
-    atomicMin(&smMinZBits, bitcast<u32>(localMinZ));
+    atomicMax(&smInvMinZBits, 0x7F7FFFFFu - bitcast<u32>(localMinZ));
   }
   workgroupBarrier();
 
@@ -137,11 +135,12 @@ fn compute_gtao(
 
   let cIdx = (lid.y + 1u) * 10u + (lid.x + 1u);
   let z0 = smDepth[cIdx];
-  let minZ = bitcast<f32>(atomicLoad(&smMinZBits));
-  if (minZ >= maxAoDist || z0 >= maxAoDist) {
+  let invMinBits = atomicLoad(&smInvMinZBits);
+  if (invMinBits == 0u || z0 >= maxAoDist) {
     textureStore(aoOutTex, coord, vec4<f32>(1.0, 1.0, 1.0, 1.0));
     return;
   }
+  let minZ = bitcast<f32>(0x7F7FFFFFu - invMinBits);
 
   let projScale = abs(params.invProj[0][0]);
   // Workgroup-uniform bit-exact open-floor/sky skip:
@@ -214,17 +213,19 @@ fn compute_gtao(
   let dPy = select(pY - P, P - pY, useU);
   let N = normalize(cross(dPy, dPx));
 
-  // Project world-space AO radius (~1.85m) cleanly into UV radius
-  let maxR2 = (radiusM * 1.8) * (radiusM * 1.8);
-  let invFalloffR2 = 1.0 / ((radiusM * 1.65) * (radiusM * 1.65));
+  // Project world-space AO radius (~1.85m) cleanly into UV radius (exact falloffR2 skips zero-weight tail!)
+  let falloffR = radiusM * 1.65;
+  let falloffR2 = falloffR * falloffR;
+  let invFalloffR2 = 1.0 / falloffR2;
   let maxUvRad = clamp(radiusM / max(viewDist * projScale * 2.0, 0.15), 0.008, 0.095);
   let maxPxRad = maxUvRad * max(aoSizeF.x, aoSizeF.y);
 
   let jitter = ign(vec2<f32>(gid.xy));
   let baseAngle = jitter * 3.14159265;
   let aspect = params.sizeInfo.x / max(params.sizeInfo.y, 1.0);
-  let mip1Size = max(aoSize >> vec2<u32>(1u, 1u), vec2<i32>(1, 1));
-  let mip1SizeF = vec2<f32>(mip1Size);
+  let aoSizeU = vec2<u32>(u32(aoSize.x), u32(aoSize.y));
+  let mip1SizeU = max(aoSizeU >> vec2<u32>(1u, 1u), vec2<u32>(1u, 1u));
+  let mip1SizeF = vec2<f32>(mip1SizeU);
   let basePx0 = uv * aoSizeF;
   let basePx1 = uv * mip1SizeF;
 
@@ -252,24 +253,24 @@ fn compute_gtao(
     if (runStep1) {
       let dPx1 = dirPx0 * s1;
       let dNdc1 = dirNdc * s1;
-      maxSinP = evalHorizonTap(basePx0 + dPx1, aoSizeF, 0, baseNdc + dNdc1, P, N, maxR2, invFalloffR2, maxSinP);
-      maxSinN = evalHorizonTap(basePx0 - dPx1, aoSizeF, 0, baseNdc - dNdc1, P, N, maxR2, invFalloffR2, maxSinN);
+      maxSinP = evalHorizonTap(basePx0 + dPx1, aoSizeU, 0, baseNdc + dNdc1, P, N, falloffR2, invFalloffR2, maxSinP);
+      maxSinN = evalHorizonTap(basePx0 - dPx1, aoSizeU, 0, baseNdc - dNdc1, P, N, falloffR2, invFalloffR2, maxSinN);
     }
 
     let dPx2 = dirPx0 * s2;
     let dNdc2 = dirNdc * s2;
-    maxSinP = evalHorizonTap(basePx0 + dPx2, aoSizeF, 0, baseNdc + dNdc2, P, N, maxR2, invFalloffR2, maxSinP);
-    maxSinN = evalHorizonTap(basePx0 - dPx2, aoSizeF, 0, baseNdc - dNdc2, P, N, maxR2, invFalloffR2, maxSinN);
+    maxSinP = evalHorizonTap(basePx0 + dPx2, aoSizeU, 0, baseNdc + dNdc2, P, N, falloffR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx0 - dPx2, aoSizeU, 0, baseNdc - dNdc2, P, N, falloffR2, invFalloffR2, maxSinN);
 
     let dPx3 = dirPx1 * s3;
     let dNdc3 = dirNdc * s3;
-    maxSinP = evalHorizonTap(basePx1 + dPx3, mip1SizeF, 1, baseNdc + dNdc3, P, N, maxR2, invFalloffR2, maxSinP);
-    maxSinN = evalHorizonTap(basePx1 - dPx3, mip1SizeF, 1, baseNdc - dNdc3, P, N, maxR2, invFalloffR2, maxSinN);
+    maxSinP = evalHorizonTap(basePx1 + dPx3, mip1SizeU, 1, baseNdc + dNdc3, P, N, falloffR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx1 - dPx3, mip1SizeU, 1, baseNdc - dNdc3, P, N, falloffR2, invFalloffR2, maxSinN);
 
     let dPx4 = dirPx1 * s4;
     let dNdc4 = dirNdc * s4;
-    maxSinP = evalHorizonTap(basePx1 + dPx4, mip1SizeF, 1, baseNdc + dNdc4, P, N, maxR2, invFalloffR2, maxSinP);
-    maxSinN = evalHorizonTap(basePx1 - dPx4, mip1SizeF, 1, baseNdc - dNdc4, P, N, maxR2, invFalloffR2, maxSinN);
+    maxSinP = evalHorizonTap(basePx1 + dPx4, mip1SizeU, 1, baseNdc + dNdc4, P, N, falloffR2, invFalloffR2, maxSinP);
+    maxSinN = evalHorizonTap(basePx1 - dPx4, mip1SizeU, 1, baseNdc - dNdc4, P, N, falloffR2, invFalloffR2, maxSinN);
 
     occSum += maxSinP + maxSinN;
     let nextX = rotX * 0.5 - rotY * 0.866025404;
@@ -291,59 +292,58 @@ fn compute_gtao(
 
 var<workgroup> smBlurAo: array<f32, 112>;
 var<workgroup> smBlurZ: array<f32, 112>;
-var<workgroup> smBlurGb: array<vec2<f32>, 112>;
+var<workgroup> smBlurGb: array<u32, 64>;
 var<workgroup> smBlurAny: atomic<u32>;
 
-// Shared-memory 1D separable bilateral blur (ZERO full-res depthTex reads, 7x fewer texture loads,
-// lossless all-unoccluded tile early-out + zero redundant packDepth16 sqrt!)
+// Compile-time specialized 2D-cache-coherent separable bilateral blur (1 barrier total, zero-round unpackDepth16,
+// 256B packed smBlurGb on H-pass & ZERO smBlurGb LDS on V-pass since main shading only reads gtaoTex.r!)
 @compute @workgroup_size(8, 8)
 fn blur_gtao(
   @builtin(global_invocation_id) gid: vec3<u32>,
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
-  if (lid.x == 0u && lid.y == 0u) {
-    atomicStore(&smBlurAny, 0u);
-  }
-  workgroupBarrier();
-
   let aoSize = vec2<i32>(i32(params.sizeInfo.z), i32(params.sizeInfo.w));
-  let isH = params.aoConfig.z > 0.5;
-  let dir = select(vec2<i32>(0, 1), vec2<i32>(1, 0), isH);
-  let mainLid = select(lid.y, lid.x, isH);
-  let perpLid = select(lid.x, lid.y, isH);
+  let maxC = aoSize - vec2<i32>(1);
+  let dir = select(vec2<i32>(0, 1), vec2<i32>(1, 0), SPEC_BLUR_H);
+  let mainLid = select(lid.y, lid.x, SPEC_BLUR_H);
+  let perpLid = select(lid.x, lid.y, SPEC_BLUR_H);
   let baseCoord = vec2<i32>(i32(wid.x * 8u), i32(wid.y * 8u));
-  let perpOffset = select(vec2<i32>(i32(perpLid), 0), vec2<i32>(0, i32(perpLid)), isH);
+  let perpOffset = select(vec2<i32>(i32(perpLid), 0), vec2<i32>(0, i32(perpLid)), SPEC_BLUR_H);
 
   // Coalesced preload of 14-wide x 8-high tile (radius=3 halo on each side) into on-chip LDS!
-  let c0 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) - 3), vec2<i32>(0), aoSize - vec2<i32>(1));
+  let c0 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) - 3), vec2<i32>(0), maxC);
   let s0 = textureLoad(aoInTex, c0, 0);
   let rowBase = perpLid * 14u;
   var localAny = s0.r < 0.996;
   smBlurAo[rowBase + mainLid] = s0.r;
   smBlurZ[rowBase + mainLid] = unpackDepth16(s0.gb);
-  smBlurGb[rowBase + mainLid] = s0.gb;
+  if (SPEC_BLUR_H && mainLid >= 3u) {
+    smBlurGb[perpLid * 8u + (mainLid - 3u)] = pack2x16unorm(s0.gb);
+  }
 
   if (mainLid < 6u) {
-    let c1 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) + 5), vec2<i32>(0), aoSize - vec2<i32>(1));
+    let c1 = clamp(baseCoord + perpOffset + dir * (i32(mainLid) + 5), vec2<i32>(0), maxC);
     let s1 = textureLoad(aoInTex, c1, 0);
     if (s1.r < 0.996) { localAny = true; }
     smBlurAo[rowBase + mainLid + 8u] = s1.r;
     smBlurZ[rowBase + mainLid + 8u] = unpackDepth16(s1.gb);
-    smBlurGb[rowBase + mainLid + 8u] = s1.gb;
+    if (SPEC_BLUR_H && mainLid < 3u) {
+      smBlurGb[perpLid * 8u + (mainLid + 5u)] = pack2x16unorm(s1.gb);
+    }
   }
+  // WGSL guarantees zero-init of smBlurAny -> eliminates the redundant init barrier!
   if (localAny) {
     atomicStore(&smBlurAny, 1u);
   }
-
   workgroupBarrier();
 
   if (i32(gid.x) >= aoSize.x || i32(gid.y) >= aoSize.y) { return; }
 
   let centerIdx = rowBase + mainLid + 3u;
-  let centerGb = smBlurGb[centerIdx];
+  let centerGb = select(vec2<f32>(0.0), unpack2x16unorm(smBlurGb[perpLid * 8u + mainLid]), SPEC_BLUR_H);
   // Bit-exact tile early-out: when every pixel in the 14x8 tile is unoccluded (sky, distant horizon, open sea),
-  // any bilateral average of 1.0 is 1.0 -> skip all 12 exp2() SFU ops + bilateral taps!
+  // any bilateral average of 1.0 is 1.0 -> skip all bilateral taps!
   if (atomicLoad(&smBlurAny) == 0u) {
     textureStore(aoOutTex, vec2<i32>(gid.xy), vec4<f32>(1.0, centerGb.x, centerGb.y, 1.0));
     return;

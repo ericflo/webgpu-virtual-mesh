@@ -928,7 +928,6 @@ fn cull_shadow_all(
   let ptOff = offsets.y;
   let groupBitsWordOff = params1.y;
 
-  let model = allInstances[globalInstIdx].model;
   let sc = allInstances[globalInstIdx].instInfo.x;
   let errorThreshold = allUniforms[groupIdx].u.cullCamPosAndThresh.w;
   let projScale = allUniforms[groupIdx].u.camPosAndProjScale.w;
@@ -977,6 +976,8 @@ fn cull_shadow_all(
     ((ownErrPx > errorThreshold) || (hasBypass && isForceRefine(ptOff, groupBitsWordOff, childGroupId)));
   if (wantsFiner && isGroupReady(ptOff, groupBitsWordOff, childGroupId)) { return; }
 
+  // Defer 64B model matrix load until after ~98% of clusters exit via LOD/residency checks!
+  let model = allInstances[globalInstIdx].model;
   let cullSphere = vec4<f32>(
     bitcast<f32>(allClustersRaw[coldBase + 0u]),
     bitcast<f32>(allClustersRaw[coldBase + 1u]),

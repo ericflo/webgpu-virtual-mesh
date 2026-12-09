@@ -518,7 +518,8 @@ export class VirtualMeshSceneRenderer {
   private hizReduce4Pipeline!: GPUComputePipeline;
   private gtaoDepthPipeline!: GPUComputePipeline;
   private gtaoComputePipeline!: GPUComputePipeline;
-  private gtaoBlurPipeline!: GPUComputePipeline;
+  private gtaoBlurHPipeline!: GPUComputePipeline;
+  private gtaoBlurVPipeline!: GPUComputePipeline;
   private visResetTilesPipeline!: GPUComputePipeline;
   private visClassifyTilesPipeline!: GPUComputePipeline;
 
@@ -1150,10 +1151,16 @@ export class VirtualMeshSceneRenderer {
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoComputeBGL] }),
       compute: { module: gtaoMod, entryPoint: 'compute_gtao' },
     });
-    this.gtaoBlurPipeline = device.createComputePipeline({
-      label: 'vgm-scene-gtao-blur',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBlurBGL] }),
-      compute: { module: gtaoMod, entryPoint: 'blur_gtao' },
+    const gtaoBlurLayout = device.createPipelineLayout({ bindGroupLayouts: [this.gtaoBlurBGL] });
+    this.gtaoBlurHPipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-blur-h',
+      layout: gtaoBlurLayout,
+      compute: { module: gtaoMod, entryPoint: 'blur_gtao', constants: { SPEC_BLUR_H: 1 } },
+    });
+    this.gtaoBlurVPipeline = device.createComputePipeline({
+      label: 'vgm-scene-gtao-blur-v',
+      layout: gtaoBlurLayout,
+      compute: { module: gtaoMod, entryPoint: 'blur_gtao', constants: { SPEC_BLUR_H: 0 } },
     });
 
     const visClassifyLayout = device.createPipelineLayout({ bindGroupLayouts: [this.visClassifyBGL] });
@@ -4489,10 +4496,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     gtaoPass.setBindGroup(0, targets.gtaoRawBG);
     gtaoPass.dispatchWorkgroups(gx, gy);
 
-    gtaoPass.setPipeline(this.gtaoBlurPipeline);
+    gtaoPass.setPipeline(this.gtaoBlurHPipeline);
     gtaoPass.setBindGroup(0, targets.gtaoBlurHBG);
     gtaoPass.dispatchWorkgroups(gx, gy);
 
+    gtaoPass.setPipeline(this.gtaoBlurVPipeline);
     gtaoPass.setBindGroup(0, targets.gtaoBlurVBG);
     gtaoPass.dispatchWorkgroups(gx, gy);
 

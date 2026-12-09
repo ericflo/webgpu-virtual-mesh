@@ -68,8 +68,7 @@ struct DispatchIndirectArgs {
 // Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
 // When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
 var<workgroup> smPos: array<vec4<f32>, 256>;
-var<workgroup> smStartCl: u32;
-var<workgroup> smEndCl: u32;
+var<workgroup> smBounds: vec2<u32>;
 var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
 
@@ -128,11 +127,11 @@ fn tri_cull_scene(
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   if (lid.x == 0u) {
-    smStartCl = tGlobalCtrl.visStartIdx;
-    smEndCl = tGlobalCtrl.clampedVisClusters;
+    smBounds = vec2<u32>(tGlobalCtrl.visStartIdx, tGlobalCtrl.clampedVisClusters);
   }
-  let startCl = workgroupUniformLoad(&smStartCl);
-  let endCl = workgroupUniformLoad(&smEndCl);
+  let bounds = workgroupUniformLoad(&smBounds);
+  let startCl = bounds.x;
+  let endCl = bounds.y;
   let countCl = select(0u, endCl - startCl, endCl > startCl);
 
   let doTriHiz = SPEC_ENABLE_TRI_HIZ && (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
@@ -147,19 +146,20 @@ fn tri_cull_scene(
   let maxMipF = f32(tc.hizMaxMip);
 
   for (var visIdx = startCl + wid.x; visIdx < endCl; visIdx = visIdx + 65535u) {
-    // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
-    let vis = tVisible[visIdx];
+    // Field-selective scalar loads skip unused clusterId & uvMin (25% less tVisible traffic!)
+    let globalInstAndVert = tVisible[visIdx].globalInstAndVert;
+    let instAndTri = tVisible[visIdx].instAndTri;
+    let dataBaseWord = tVisible[visIdx].dataBaseWord;
+    let h0 = tVisible[visIdx].h0;
+    let h1 = tVisible[visIdx].h1;
+    let h2p = tVisible[visIdx].h2Packed;
     if (lid.x < 4u) {
       atomicStore(&smMask[lid.x], 0u);
     }
-    let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
-    let vertCount = min(256u, (vis.globalInstAndVert >> 14u) & 511u);
-    let triCount = (vis.instAndTri >> 12u) & 0xFFu;
-    let groupIdPlus1 = ((vis.instAndTri >> 20u) & 31u) | (((vis.globalInstAndVert >> 28u) & 1u) << 5u);
-    let dataBaseWord = vis.dataBaseWord;
-    let h0 = vis.h0;
-    let h1 = vis.h1;
-    let h2p = vis.h2Packed;
+    let globalInstIdx = globalInstAndVert & 0x3FFFu;
+    let vertCount = min(256u, (globalInstAndVert >> 14u) & 511u);
+    let triCount = (instAndTri >> 12u) & 0xFFu;
+    let groupIdPlus1 = ((instAndTri >> 20u) & 31u) | (((globalInstAndVert >> 28u) & 1u) << 5u);
 
     let minX = h0 & 0xFFFFu;
     let minY = h0 >> 16u;
@@ -173,6 +173,11 @@ fn tri_cull_scene(
     let triBitOff = h2p >> 16u;
 
     let mvp = tInstMvpNorm[globalInstIdx];
+    let mvp0 = mvp[0];
+    let mvp1 = mvp[1];
+    let mvp2 = mvp[2];
+    // Fold cluster quantized min-origin into clip-space base ONCE (eliminates 3 int adds/vertex!)
+    let mvpOrigin = mvp[3] + mvp0 * f32(minX) + mvp1 * f32(minY) + mvp2 * f32(minZ);
     let bxy = bx + by;
     let posBits = bxy + bz;
     let xMask = (1u << bx) - 1u;
@@ -187,18 +192,18 @@ fn tri_cull_scene(
       let pw1 = tPagePool[pWIdx + 1u];
       let pRShift = (32u - pBitOff) & 31u;
       let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
-      let gx = minX + (pLo & xMask);
-      let gy = minY + ((pLo >> bx) & yMask);
-      var gzRaw = pLo >> bxy;
+      let dx = pLo & xMask;
+      let dy = (pLo >> bx) & yMask;
+      var dzRaw = pLo >> bxy;
       if (posBits > 32u) {
         var pHi = pw1 >> pBitOff;
         if (pBitOff + posBits > 64u) {
           pHi = pHi | (tPagePool[pWIdx + 2u] << pRShift);
         }
-        gzRaw = gzRaw | (pHi << (32u - bxy));
+        dzRaw = dzRaw | (pHi << (32u - bxy));
       }
-      let gz = minZ + (gzRaw & zMask);
-      let cp = mvp * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+      let dz = dzRaw & zMask;
+      let cp = mvpOrigin + mvp0 * f32(dx) + mvp1 * f32(dy) + mvp2 * f32(dz);
       if (cp.w > 1e-4) {
         let invW = 1.0 / cp.w;
         smPos[vi] = vec4<f32>(cp.xyz * invW, cp.w);
