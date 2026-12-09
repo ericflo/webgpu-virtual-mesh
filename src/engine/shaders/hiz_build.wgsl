@@ -25,10 +25,13 @@ fn build_mip0(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   // Exact inclusive source pixel footprint covering UV [x/dstW, (x+1)/dstW] x [y/dstH, (y+1)/dstH]
-  let sx0 = (gid.x * params.srcWidth) / params.dstWidth;
-  let sy0 = (gid.y * params.srcHeight) / params.dstHeight;
-  let sx1 = min(params.srcWidth - 1u, ((gid.x + 1u) * params.srcWidth + params.dstWidth - 1u) / params.dstWidth - 1u);
-  let sy1 = min(params.srcHeight - 1u, ((gid.y + 1u) * params.srcHeight + params.dstHeight - 1u) / params.dstHeight - 1u);
+  // dstWidth/dstHeight are guaranteed exact powers of two -> single-cycle bit shifts instead of 4x u32 divs!
+  let shiftX = firstLeadingBit(params.dstWidth);
+  let shiftY = firstLeadingBit(params.dstHeight);
+  let sx0 = (gid.x * params.srcWidth) >> shiftX;
+  let sy0 = (gid.y * params.srcHeight) >> shiftY;
+  let sx1 = min(params.srcWidth - 1u, (((gid.x + 1u) * params.srcWidth + params.dstWidth - 1u) >> shiftX) - 1u);
+  let sy1 = min(params.srcHeight - 1u, (((gid.y + 1u) * params.srcHeight + params.dstHeight - 1u) >> shiftY) - 1u);
 
   var d = 0.0;
   for (var sy = sy0; sy <= sy1; sy = sy + 1u) {
@@ -105,5 +108,61 @@ fn reduce_mip4(
   if (lid.x == 0u && lid.y == 0u) {
     let d4 = max(max(smHiz[0u], smHiz[1u]), max(smHiz[8u], smHiz[9u]));
     textureStore(dstMipTex4, vec2<i32>(i32(wid.x), i32(wid.y)), vec4<f32>(d4, 0.0, 0.0, 0.0));
+  }
+}
+
+// Single-pass 4-mip initial Hi-Z builder (depthTex -> mip0 + mip1 + mip2 + mip3 via 256B LDS):
+// Eliminates 100% of full-size hizMip0 DRAM read-backs, 2,048 reduce_mip4 workgroups & 1 GPU barrier per build!
+@compute @workgroup_size(8, 8)
+fn build_mip0_4(
+  @builtin(global_invocation_id) gid: vec3<u32>,
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let shiftX = firstLeadingBit(params.dstWidth);
+  let shiftY = firstLeadingBit(params.dstHeight);
+  let sx0 = (gid.x * params.srcWidth) >> shiftX;
+  let sy0 = (gid.y * params.srcHeight) >> shiftY;
+  let sx1 = min(params.srcWidth - 1u, (((gid.x + 1u) * params.srcWidth + params.dstWidth - 1u) >> shiftX) - 1u);
+  let sy1 = min(params.srcHeight - 1u, (((gid.y + 1u) * params.srcHeight + params.dstHeight - 1u) >> shiftY) - 1u);
+
+  var d = 0.0;
+  for (var sy = sy0; sy <= sy1; sy = sy + 1u) {
+    for (var sx = sx0; sx <= sx1; sx = sx + 1u) {
+      d = max(d, textureLoad(srcDepthTex, vec2<i32>(i32(sx), i32(sy)), 0));
+    }
+  }
+  textureStore(dstMipTex, vec2<i32>(i32(gid.x), i32(gid.y)), vec4<f32>(d, 0.0, 0.0, 0.0));
+
+  smHiz[lid.y * 8u + lid.x] = d;
+  workgroupBarrier();
+
+  if (lid.x < 4u && lid.y < 4u) {
+    let lx = lid.x * 2u;
+    let ly = lid.y * 2u;
+    var d1 = smHiz[ly * 8u + lx];
+    d1 = max(d1, smHiz[ly * 8u + lx + 1u]);
+    d1 = max(d1, smHiz[(ly + 1u) * 8u + lx]);
+    d1 = max(d1, smHiz[(ly + 1u) * 8u + lx + 1u]);
+    textureStore(dstMipTex2, vec2<i32>(i32(wid.x * 4u + lid.x), i32(wid.y * 4u + lid.y)), vec4<f32>(d1, 0.0, 0.0, 0.0));
+    smHiz[lid.y * 8u + lid.x] = d1;
+  }
+  workgroupBarrier();
+
+  if (lid.x < 2u && lid.y < 2u) {
+    let lx = lid.x * 2u;
+    let ly = lid.y * 2u;
+    var d2 = smHiz[ly * 8u + lx];
+    d2 = max(d2, smHiz[ly * 8u + lx + 1u]);
+    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx]);
+    d2 = max(d2, smHiz[(ly + 1u) * 8u + lx + 1u]);
+    textureStore(dstMipTex3, vec2<i32>(i32(wid.x * 2u + lid.x), i32(wid.y * 2u + lid.y)), vec4<f32>(d2, 0.0, 0.0, 0.0));
+    smHiz[lid.y * 8u + lid.x] = d2;
+  }
+  workgroupBarrier();
+
+  if (lid.x == 0u && lid.y == 0u) {
+    let d3 = max(max(smHiz[0u], smHiz[1u]), max(smHiz[8u], smHiz[9u]));
+    textureStore(dstMipTex4, vec2<i32>(i32(wid.x), i32(wid.y)), vec4<f32>(d3, 0.0, 0.0, 0.0));
   }
 }

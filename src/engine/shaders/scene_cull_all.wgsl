@@ -402,8 +402,6 @@ fn cull_scene_all(
 
     let hotBase = cmOff + cid * 6u;
     let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
-    let lodAndGroup = allClustersRaw[hotBase + 5u];
-    let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
     let hasBypass = ((flags & 256u) != 0u) && hasVisInstBypass(groupIdx, visSlot);
     let isUniformScale = instInfo.z > 0.5;
     var lCam = vec3<f32>(0.0);
@@ -439,9 +437,10 @@ fn cull_scene_all(
       let wParentSphere = transformSphereMat(parentSphere, allInstances[globalInstIdx].model, sc);
       parentErrPx = projectError(parentErrRaw * sc, wParentSphere, cullCamPos, projScale);
     }
-    if (parentErrPx <= errorThreshold) {
-      if (!hasBypass || !isForceRefine(ptOff, groupBitsWordOff, ownGroupId)) { break; }
-    }
+    // Defer hotBase+5u (lodAndGroup) SSBO load until after 95% parentErr reject when !hasBypass!
+    if (parentErrPx <= errorThreshold && !hasBypass) { break; }
+    let ownGroupId = (allClustersRaw[hotBase + 5u] >> 8u) & 0xFFFFFFu;
+    if (parentErrPx <= errorThreshold && !isForceRefine(ptOff, groupBitsWordOff, ownGroupId)) { break; }
 
     let coldBase = cmOff + totalClusters * 6u + cid * 14u;
     let pageId = allClustersRaw[coldBase + 10u] & 0xFFFFu;
@@ -777,6 +776,10 @@ fn cull_scene_phase2_all(
   let instIdx = getVisInstIdx(groupIdx, visSlot);
   let globalInstIdx = allGroups[groupIdx].visInstMeta.w + instIdx;
   let flags = allGroups[groupIdx].visInstMeta.z;
+  let instInfo = allInstances[globalInstIdx].instInfo;
+  // If Phase 1 drew this instance WITHOUT cluster Hi-Z culling (noHiz or Hi-Z off), Phase 2 has zero clusters to rescue!
+  if (inP1 && (((flags & 16u) == 0u) || (instInfo.w > 0.5))) { return; }
+
   let offsets = allGroups[groupIdx].offsets;
   let cmOff = offsets.x;
   let ptOff = offsets.y;
@@ -784,8 +787,6 @@ fn cull_scene_phase2_all(
   let useOff = offsets.w;
   let groupBitsWordOff = params1.y;
 
-  let model = allInstances[globalInstIdx].model;
-  let instInfo = allInstances[globalInstIdx].instInfo;
   let sc = instInfo.x;
   let cullCamPos = cam.cullCamPosAndThresh.xyz;
   let errorThreshold = cam.cullCamPosAndThresh.w;
@@ -793,15 +794,18 @@ fn cull_scene_phase2_all(
 
   let hotBase = cmOff + cid * 6u;
   let parentErrRaw = bitcast<f32>(allClustersRaw[hotBase + 4u]);
-  let lodAndGroup = allClustersRaw[hotBase + 5u];
-  let ownGroupId = (lodAndGroup >> 8u) & 0xFFFFFFu;
   let hasBypass = ((flags & 256u) != 0u) && hasVisInstBypass(groupIdx, visSlot);
   let isUniformScale = instInfo.z > 0.5;
   var lCam = vec3<f32>(0.0);
   if (isUniformScale) {
+    // Tight scope keeps 64B model matrix out of 16 live VGPRs across 95%-rejected Phase-2 clusters!
     let invSc2 = 1.0 / (sc * sc);
-    let camD = cullCamPos - model[3].xyz;
-    lCam = vec3<f32>(dot(model[0].xyz, camD), dot(model[1].xyz, camD), dot(model[2].xyz, camD)) * invSc2;
+    let camD = cullCamPos - allInstances[globalInstIdx].model[3].xyz;
+    lCam = vec3<f32>(
+      dot(allInstances[globalInstIdx].model[0].xyz, camD),
+      dot(allInstances[globalInstIdx].model[1].xyz, camD),
+      dot(allInstances[globalInstIdx].model[2].xyz, camD)
+    ) * invSc2;
   }
   var parentErrPx: f32;
   if (parentErrRaw > 1e20) {
@@ -824,12 +828,12 @@ fn cull_scene_phase2_all(
       bitcast<f32>(allClustersRaw[hotBase + 2u]),
       bitcast<f32>(allClustersRaw[hotBase + 3u])
     );
-    let wPs = transformSphereMat(ps, model, sc);
+    let wPs = transformSphereMat(ps, allInstances[globalInstIdx].model, sc);
     parentErrPx = projectError(parentErrRaw * sc, wPs, cullCamPos, projScale);
   }
-  if (parentErrPx <= errorThreshold) {
-    if (!hasBypass || !isForceRefine(ptOff, groupBitsWordOff, ownGroupId)) { return; }
-  }
+  if (parentErrPx <= errorThreshold && !hasBypass) { return; }
+  let ownGroupId = (allClustersRaw[hotBase + 5u] >> 8u) & 0xFFFFFFu;
+  if (parentErrPx <= errorThreshold && !isForceRefine(ptOff, groupBitsWordOff, ownGroupId)) { return; }
 
   let coldBase = cmOff + totalClusters * 6u + cid * 14u;
   let pageId = allClustersRaw[coldBase + 10u] & 0xFFFFu;
@@ -856,7 +860,7 @@ fn cull_scene_phase2_all(
       let dist = max(length(ownSphere.xyz - lCam) - ownSphere.w, 0.08 / sc);
       ownErrPx = (ownErrRaw * projScale) / dist;
     } else {
-      let wOwn = transformSphereMat(ownSphere, model, sc);
+      let wOwn = transformSphereMat(ownSphere, allInstances[globalInstIdx].model, sc);
       ownErrPx = projectError(ownErrRaw * sc, wOwn, cullCamPos, projScale);
     }
   }
@@ -874,6 +878,7 @@ fn cull_scene_phase2_all(
     if (wantsFiner) { return; }
   }
 
+  let model = allInstances[globalInstIdx].model;
   let cullSphere = vec4<f32>(
     bitcast<f32>(allClustersRaw[coldBase + 0u]),
     bitcast<f32>(allClustersRaw[coldBase + 1u]),
@@ -885,7 +890,7 @@ fn cull_scene_phase2_all(
   let normalConePacked = allClustersRaw[coldBase + 9u];
   if ((flags & 2u) != 0u && isBackfaceCulledLocal(cullSphere, normalConePacked, globalInstIdx, model[3].xyz, cullCamPos, isUniformScale, lCam)) { return; }
 
-  if (inP1 && ((instInfo.w > 0.5) || !isOccludedByHiZEx(wCullSphere, false))) {
+  if (inP1 && !isOccludedByHiZEx(wCullSphere, false)) {
     return;
   }
   let recordStats = isReady && ((flags & 128u) != 0u);

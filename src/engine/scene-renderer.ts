@@ -183,6 +183,7 @@ interface ScreenTargets {
   hizTexs: [GPUTexture, GPUTexture];
   hizFullViews: [GPUTextureView, GPUTextureView];
   hizParamBufs: GPUBuffer[];
+  hizMip0Is4: boolean;
   hizMip0BGs: [GPUBindGroup, GPUBindGroup];
   hizSteps: [
     Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>,
@@ -646,6 +647,7 @@ export class VirtualMeshSceneRenderer {
   private triCullBGL!: GPUBindGroupLayout;
   private visDrawBGL!: GPUBindGroupLayout;
   private hizMip0BGL!: GPUBindGroupLayout;
+  private hizMip0_4BGL!: GPUBindGroupLayout;
   private hizReduceBGL!: GPUBindGroupLayout;
   private hizReduce4BGL!: GPUBindGroupLayout;
   private depthAssetBGL!: GPUBindGroupLayout;
@@ -680,6 +682,7 @@ export class VirtualMeshSceneRenderer {
   private triCullNoHizPipeline!: GPUComputePipeline;
   private finalizeTriCullPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
+  private hizMip0_4Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
   private gtaoDepthPipeline!: GPUComputePipeline;
@@ -925,6 +928,33 @@ export class VirtualMeshSceneRenderer {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
         {
           binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+      ],
+    });
+    this.hizMip0_4BGL = device.createBindGroupLayout({
+      label: 'vgm-scene-hiz-mip0-4-bgl',
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', viewDimension: '2d' } },
+        {
+          binding: 2,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 4,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 5,
+          visibility: GPUShaderStage.COMPUTE,
+          storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
+        },
+        {
+          binding: 6,
           visibility: GPUShaderStage.COMPUTE,
           storageTexture: { access: 'write-only', format: 'r32float', viewDimension: '2d' },
         },
@@ -1314,6 +1344,11 @@ export class VirtualMeshSceneRenderer {
       label: 'vgm-scene-hiz-mip0',
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
       compute: { module: hizMod, entryPoint: 'build_mip0' },
+    });
+    this.hizMip0_4Pipeline = device.createComputePipeline({
+      label: 'vgm-scene-hiz-mip0-4',
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0_4BGL] }),
+      compute: { module: hizMod, entryPoint: 'build_mip0_4' },
     });
     this.hizReducePipeline = device.createComputePipeline({
       label: 'vgm-scene-hiz-reduce',
@@ -2862,12 +2897,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       return b;
     };
     const hizMip0ParamBuf = mkHizP(width, height, hizW0, hizH0);
+    const hizMip0Is4 = hizMipCount >= 4 && hizW0 >= 8 && hizH0 >= 8 && (hizW0 & 7) === 0 && (hizH0 & 7) === 0;
+    const hizFirstReduceMip = hizMip0Is4 ? 4 : 1;
     const hizMipSizes: Array<{ w: number; h: number }> = [];
     for (let m = 0; m < hizMipCount; m++) {
       hizMipSizes.push({ w: Math.max(1, hizW0 >>> m), h: Math.max(1, hizH0 >>> m) });
     }
     const hizReduceParamBufs: Array<GPUBuffer | null> = new Array(hizMipCount).fill(null);
-    for (let m = 1; m < hizMipCount; ) {
+    for (let m = hizFirstReduceMip; m < hizMipCount; ) {
       const dst1 = hizMipSizes[m];
       if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
         m += 4;
@@ -2890,16 +2927,28 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       for (let m = 0; m < hizMipCount; m++) {
         mipViews.push(tex.createView({ baseMipLevel: m, mipLevelCount: 1 }));
       }
-      const mip0BG = this.device.createBindGroup({
-        layout: this.hizMip0BGL,
-        entries: [
-          { binding: 0, resource: { buffer: hizMip0ParamBuf } },
-          { binding: 1, resource: depthView },
-          { binding: 2, resource: mipViews[0] },
-        ],
-      });
+      const mip0BG = hizMip0Is4
+        ? this.device.createBindGroup({
+            layout: this.hizMip0_4BGL,
+            entries: [
+              { binding: 0, resource: { buffer: hizMip0ParamBuf } },
+              { binding: 1, resource: depthView },
+              { binding: 2, resource: mipViews[0] },
+              { binding: 4, resource: mipViews[1] },
+              { binding: 5, resource: mipViews[2] },
+              { binding: 6, resource: mipViews[3] },
+            ],
+          })
+        : this.device.createBindGroup({
+            layout: this.hizMip0BGL,
+            entries: [
+              { binding: 0, resource: { buffer: hizMip0ParamBuf } },
+              { binding: 1, resource: depthView },
+              { binding: 2, resource: mipViews[0] },
+            ],
+          });
       const steps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
-      for (let m = 1; m < hizMipCount; ) {
+      for (let m = hizFirstReduceMip; m < hizMipCount; ) {
         const dst1 = hizMipSizes[m];
         if (m + 3 < hizMipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
           steps.push({
@@ -3093,6 +3142,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       hizTexs,
       hizFullViews,
       hizParamBufs,
+      hizMip0Is4,
       hizMip0BGs,
       hizSteps,
       computeHizBG1s,
@@ -3134,7 +3184,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   private encodeBuildHiZ(pass: GPUComputePassEncoder, targets: ScreenTargets, texIdx: 0 | 1): void {
-    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setPipeline(targets.hizMip0Is4 ? this.hizMip0_4Pipeline : this.hizMip0Pipeline);
     pass.setBindGroup(0, targets.hizMip0BGs[texIdx]);
     pass.dispatchWorkgroups(Math.ceil(targets.hizW0 / 8), Math.ceil(targets.hizH0 / 8));
     let curPipe4: boolean | null = null;
@@ -5042,11 +5092,10 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     // into visView + depthView with zero holes and zero stationary overhead!
     // =========================================================================
     if (runPhase2 && !skipStaticCull) {
-      const hizP1Pass = encoder.beginComputePass({ label: 'vgm-scene-hiz-p1' });
-      this.encodeBuildHiZ(hizP1Pass, targets, curIdx);
-      hizP1Pass.end();
+      // Fuse Phase-1 Hi-Z build + Phase-2 dis-occlusion cull + tri-cull into ONE single compute pass!
+      const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-hiz-p2-cull' });
+      this.encodeBuildHiZ(p2CullPass, targets, curIdx);
 
-      const p2CullPass = encoder.beginComputePass({ label: 'vgm-scene-cull-p2' });
       p2CullPass.setBindGroup(1, targets.computeHizBG1s[prevIdx]);
       const mainVisCounts = this.mainVisCountsScratch;
       const mainMaxWgX = this.mainMaxWgXScratch;
