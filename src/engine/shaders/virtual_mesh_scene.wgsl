@@ -1552,11 +1552,12 @@ fn vnoise2(p: vec2<f32>) -> f32 {
   return snoise2Grad(p).x;
 }
 
-// L2-hot 256x256 hardware-bilinear seamless periodic C2 gradient-noise LUT (period = 32 cells):
-//   .r = val in [0, 1], .gb = exact analytical (dVal/dx, dVal/dy), .a = independent 2x-frequency octave!
-// Replaces ~75 ALU + 6 sin/cos SFU ops with ONE single 1-cycle hardware bilinear texture fetch!
+// L2-hot 256x256 rgba8unorm hardware-bilinear seamless periodic C2 gradient-noise LUT (period = 32 cells, 256KB):
+//   .r = val in [0, 1], .gb = zero-bias analytical (dVal/dx, dVal/dy) in [-1.5, +1.5], .a = independent 2x-freq octave!
+// 2x full-rate hardware bilinear TMU throughput & 50% smaller cache footprint vs rgba16float!
 fn sampleNoiseGrad(p: vec2<f32>) -> vec3<f32> {
-  return textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0).rgb;
+  let s = textureSampleLevel(noiseLutTex, tileSampler, p * (1.0 / 32.0), 0.0);
+  return vec3<f32>(s.r, s.g * 3.01181102 - 1.5, s.b * 3.01181102 - 1.5);
 }
 
 fn sampleNoiseVal(p: vec2<f32>) -> f32 {
