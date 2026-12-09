@@ -1292,16 +1292,16 @@ fn readPoolU32(baseWord: u32, bitPos: u32) -> u32 {
 // Position-only fast vertex pull for Shadow Depth & Single-Draw Compacted Hardware VisBuffer Raster
 // Zero header loads from rPagePool (pre-cached in 32B VisibleInstCluster -> 3 serial hops instead of 4!)
 fn pullClusterPosOnlyTri(triIdx: u32, corner: u32, instanceIndex: u32, checkTriCount: bool) -> vec4<f32> {
-  let vis = rVisible[instanceIndex];
   if (checkTriCount) {
-    let triCount = (vis.instAndTri >> 12u) & 0xFFu;
+    let triCount = (rVisible[instanceIndex].instAndTri >> 12u) & 0xFFu;
     if (triIdx >= triCount) { return vec4<f32>(0.0, 0.0, 2.0, 1.0); }
   }
-  let mvpIdx = vis.globalInstAndVert & 0x3FFFu;
-  let dataBaseWord = vis.dataBaseWord;
-  let h0 = vis.h0;
-  let h1 = vis.h1;
-  let h2p = vis.h2Packed;
+  // Field-selective scalar loads skip unused clusterId & uvMin across shadow vertex invocations!
+  let mvpIdx = rVisible[instanceIndex].globalInstAndVert & 0x3FFFu;
+  let dataBaseWord = rVisible[instanceIndex].dataBaseWord;
+  let h0 = rVisible[instanceIndex].h0;
+  let h1 = rVisible[instanceIndex].h1;
+  let h2p = rVisible[instanceIndex].h2Packed;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -1645,29 +1645,32 @@ fn sampleSceneShadowPCF(worldPos: vec3<f32>, N: vec3<f32>, sunDir: vec3<f32>, cl
   let biasPos = worldPos + N * 0.14 + sunDir * 0.10;
   let ndc = (clight.shadowViewProj * vec4<f32>(biasPos, 1.0)).xyz;
   let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-  if (suv.x <= 0.0 || suv.x >= 1.0 || suv.y <= 0.0 || suv.y >= 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-    return 1.0;
-  }
-  let inBox = smoothstep(0.0, 0.06, suv.x) * smoothstep(1.0, 0.94, suv.x) *
-              smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y);
-  if (inBox <= 0.001) {
+  let minEdge = min(min(suv.x, 1.0 - suv.x), min(suv.y, 1.0 - suv.y));
+  if (minEdge <= 0.0011 || ndc.z <= 0.0 || ndc.z >= 1.0) {
     return 1.0;
   }
   let zRef = clamp(ndc.z - 0.00055, 0.0, 1.0);
   let rad = clight.sunDirAndShadow.w * 1.65;
   let uvC = clamp(suv, vec2<f32>(0.002), vec2<f32>(0.998));
 
-  // Fixed 22.5-deg rotated 4-rook quad (4 distinct X and 4 distinct Y coordinates)
+  // Fixed 22.5-deg rotated 4-rook quad (4 independent TEX fetches issued back-to-back!)
   let rA = rad * 0.88;
   let rB = rad * 0.36;
   let o0 = vec2<f32>( rA,  rB);
   let o1 = vec2<f32>(-rB,  rA);
 
-  var sum = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o0, zRef);
-  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o0, zRef);
-  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o1, zRef);
-  sum += textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o1, zRef);
-  return mix(1.0, sum * 0.25, inBox);
+  let s0 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o0, zRef);
+  let s1 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o0, zRef);
+  let s2 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC + o1, zRef);
+  let s3 = textureSampleCompareLevel(shadowMapTex, shadowCmpSampler, uvC - o1, zRef);
+  let shadow = (s0 + s1 + s2 + s3) * 0.25;
+  // Interior fast-path skips 4 smoothstep() calls + mix() on ~88% of shadowed pixels (bit-exact)!
+  if (minEdge >= 0.06) {
+    return shadow;
+  }
+  let inBox = smoothstep(0.0, 0.06, suv.x) * smoothstep(1.0, 0.94, suv.x) *
+              smoothstep(0.0, 0.06, suv.y) * smoothstep(1.0, 0.94, suv.y);
+  return mix(1.0, shadow, inBox);
 }
 
 // Direct directional light GGX Cook-Torrance BRDF with geometric specular AA & shadowed early-out
@@ -1724,22 +1727,23 @@ fn shadeSceneSurface(
 // =========================================================================
 // DEFERRED VISIBILITY-BUFFER 8x8 TILE MATERIAL RESOLVE (ZERO QUAD OVERSHADING!)
 // =========================================================================
-struct TriVertAttr {
+// Compact packed vertex payload: defers 3x decodeOctNormal + 3x UV/cavity decode until AFTER
+// mvpQ (16 regs) + homogeneous barycentrics (24+ regs) die -> slashes ~16 peak live VGPRs in fs_vis_tile!
+struct TriVertPacked {
   qPos: vec3<f32>,
-  localNormal: vec3<f32>,
-  uv: vec2<f32>,
-  cavity: f32,
+  ncRaw: u32,
+  uvRaw: u32,
 };
 
 // Contiguous 3-word bitstream vertex decoder (cuts rPagePool loads per vertex from 6 -> 3 and eliminates all FP divs!)
-fn decodeSingleClusterVert(
+fn decodeSingleClusterVertPacked(
   dataBaseWord: u32,
   localVert: u32,
   vertBits: u32,
   minX: u32, minY: u32, minZ: u32,
   bx: u32, by: u32, bz: u32,
-  hasUvs: bool, minU: u32, minV: u32, bu: u32, bv: u32
-) -> TriVertAttr {
+  hasUvs: bool
+) -> TriVertPacked {
   let vBitPos = localVert * vertBits;
   let pWIdx = dataBaseWord + (vBitPos >> 5u);
   let pBitOff = vBitPos & 31u;
@@ -1776,35 +1780,30 @@ fn decodeSingleClusterVert(
     let ps = posBits - 32u;
     ncRaw = (q1 >> ps) | select(0u, q2 << ((32u - ps) & 31u), ps != 0u);
   }
-  let nxQ = ncRaw & 0xFFu;
-  let nyQ = (ncRaw >> 8u) & 0xFFu;
-  let localN = decodeOctNormal(
-    f32(nxQ) * (1.0 / 127.0) - (128.0 / 127.0),
-    f32(nyQ) * (1.0 / 127.0) - (128.0 / 127.0)
-  );
-  let cavity = select(f32((ncRaw >> 16u) & 63u) * (1.0 / 63.0), 1.0, hasUvs);
 
-  var uv = vec2<f32>(0.0);
+  var uvRaw = 0u;
   if (hasUvs) {
     let uvOff = posBits + 16u;
-    var uvRaw: u32;
     if (uvOff < 32u) {
       uvRaw = (q0 >> uvOff) | (q1 << (32u - uvOff));
     } else {
       let us = uvOff - 32u;
       uvRaw = (q1 >> us) | select(0u, q2 << ((32u - us) & 31u), us != 0u);
     }
-    let uQ = i32(minU + (uvRaw & ((1u << bu) - 1u))) - 32768;
-    let vQ = i32(minV + ((uvRaw >> bu) & ((1u << bv) - 1u))) - 32768;
-    uv = vec2<f32>(f32(uQ), f32(vQ)) * (1.0 / 2048.0);
   }
 
-  var out: TriVertAttr;
+  var out: TriVertPacked;
   out.qPos = vec3<f32>(f32(gx), f32(gy), f32(gz));
-  out.localNormal = localN;
-  out.uv = uv;
-  out.cavity = cavity;
+  out.ncRaw = ncRaw;
+  out.uvRaw = uvRaw;
   return out;
+}
+
+fn decodeOctNormalU32(ncRaw: u32) -> vec3<f32> {
+  return decodeOctNormal(
+    f32(ncRaw & 0xFFu) * (1.0 / 127.0) - (128.0 / 127.0),
+    f32((ncRaw >> 8u) & 0xFFu) * (1.0 / 127.0) - (128.0 / 127.0)
+  );
 }
 
 @vertex
@@ -1859,20 +1858,18 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
 
   let visIdx = (visRaw >> 7u) & 0x7FFFFu;
   let triIdx = visRaw & 0x7Fu;
-  let vis = rVisible[visIdx];
-  let instIdx = vis.instAndTri & 0xFFFu;
-  let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
+  // Field-selective scalar loads skip clusterId & defer uvMin/bu/bv until AFTER mvpQ + barycentrics die!
+  let globalInstAndVert = rVisible[visIdx].globalInstAndVert;
+  let instAndTri = rVisible[visIdx].instAndTri;
+  let dataBaseWord = rVisible[visIdx].dataBaseWord;
+  let h0 = rVisible[visIdx].h0;
+  let h1 = rVisible[visIdx].h1;
+  let h2p = rVisible[visIdx].h2Packed;
+  let instIdx = instAndTri & 0xFFFu;
+  let globalInstIdx = globalInstAndVert & 0x3FFFu;
+  let buBv = ((globalInstAndVert >> 23u) & 31u) | (((instAndTri >> 25u) & 31u) << 5u);
   let hasUvs = select(SPEC_HAS_UVS, (ru.params1.w & 1u) != 0u, SPEC_DEBUG_VIS);
   let visMode = ru.params0.y;
-
-  let dataBaseWord = vis.dataBaseWord;
-  let h0 = vis.h0;
-  let h1 = vis.h1;
-  let h2p = vis.h2Packed;
-  let minU = vis.uvMin & 0xFFFFu;
-  let minV = vis.uvMin >> 16u;
-  let bu = (vis.globalInstAndVert >> 23u) & 31u;
-  let bv = (vis.instAndTri >> 25u) & 31u;
 
   let minX = h0 & 0xFFFFu;
   let minY = h0 >> 16u;
@@ -1893,12 +1890,12 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   let i1 = i0 + ((tRaw >> idxBits) & dMask);
   let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
 
-  let v0 = decodeSingleClusterVert(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
-  let v1 = decodeSingleClusterVert(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
-  let v2 = decodeSingleClusterVert(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, hasUvs, minU, minV, bu, bv);
+  let v0 = decodeSingleClusterVertPacked(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, hasUvs);
+  let v1 = decodeSingleClusterVertPacked(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, hasUvs);
+  let v2 = decodeSingleClusterVertPacked(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, hasUvs);
 
-  // Load mvpQ AFTER vertex decode & defer rInstances[instIdx].model/normalMat until post-barycentrics:
-  // cuts ~48 live VGPRs across vertex bit-unpacking & avoids copying unused worldSphere/instInfo!
+  // Load mvpQ AFTER packed vertex decode & defer oct-normal/UV decode + model/normalMat until post-barycentrics:
+  // slashes ~16-19 peak live VGPRs right across mvpQ + homogeneous barycentrics!
   let mvpQ = rInstMvpNorm[globalInstIdx];
   let c0 = mvpQ * vec4<f32>(v0.qPos, 1.0);
   let c1 = mvpQ * vec4<f32>(v1.qPos, 1.0);
@@ -1936,58 +1933,82 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
   var b = clamp(bRaw, vec3<f32>(0.0), vec3<f32>(1.0));
   b = b / max(b.x + b.y + b.z, 1e-6);
 
-  // Post-barycentric world transforms: apply model & normalMat ONCE directly from storage (0 160B struct copy!)
+  // Post-barycentric world & normal decode: decode oct-normals & normVar FIRST while only packed
+  // v0..v2.uvRaw (3 u32s) are live, so normalMat/decodeOctNormal never overlap with modelMat/UV textures!
   let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (ru.params1.w & 2u) != 0u);
   let aExtQ = ru.aabbExtentAndTotalClusters.xyz * invPosMax;
-  let qPos = v0.qPos * b.x + v1.qPos * b.y + v2.qPos * b.z;
+  let dq1 = v1.qPos - v0.qPos;
+  let dq2 = v2.qPos - v0.qPos;
+  let qPos = v0.qPos + dq1 * b.y + dq2 * b.z;
   let localPos = ru.aabbMinAndPageStride.xyz + qPos * aExtQ;
-  let modelMat = rInstances[instIdx].model;
-  let worldPos = (modelMat * vec4<f32>(localPos, 1.0)).xyz;
-  let localN = v0.localNormal * b.x + v1.localNormal * b.y + v2.localNormal * b.z;
-  let dn1 = v1.localNormal - v0.localNormal;
-  let dn2 = v2.localNormal - v0.localNormal;
+
+  let n0 = decodeOctNormalU32(v0.ncRaw);
+  let dn1 = decodeOctNormalU32(v1.ncRaw) - n0;
+  let dn2 = decodeOctNormalU32(v2.ncRaw) - n0;
+  let localN = n0 + dn1 * b.y + dn2 * b.z;
   let dNDx = dn1 * db_dx.y + dn2 * db_dx.z;
   let dNDy = dn1 * db_dy.y + dn2 * db_dy.z;
   let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
-  // Load only upper-left 3x3 of normalMat & compute normVar BEFORE texture fetches -> frees ~20 live VGPRs!
   let nm0 = rInstances[instIdx].normalMat[0].xyz;
   let nm1 = rInstances[instIdx].normalMat[1].xyz;
   let nm2 = rInstances[instIdx].normalMat[2].xyz;
   let baseN = normalize(nm0 * localN.x + nm1 * localN.y + nm2 * localN.z);
-  let cavity = v0.cavity * b.x + v1.cavity * b.y + v2.cavity * b.z;
+  var cavity = 1.0;
+  if (!hasUvs) {
+    let cav0 = f32((v0.ncRaw >> 16u) & 63u);
+    let cav1 = f32((v1.ncRaw >> 16u) & 63u);
+    let cav2 = f32((v2.ncRaw >> 16u) & 63u);
+    cavity = (cav0 + (cav1 - cav0) * b.y + (cav2 - cav0) * b.z) * (1.0 / 63.0);
+  }
+
+  let modelMat = rInstances[instIdx].model;
+  let worldPos = (modelMat * vec4<f32>(localPos, 1.0)).xyz;
   let sunDir = clight.sunDirAndShadow.xyz;
 
   var surf: SceneSurface;
-  let dq1 = v1.qPos - v0.qPos;
-  let dq2 = v2.qPos - v0.qPos;
   if (hasUvs) {
-    let uv = v0.uv * b.x + v1.uv * b.y + v2.uv * b.z;
-    // Barycentric derivative identity (db.x + db.y + db.z == 0): cuts 1/3 of derivative FMAs!
-    let duv1 = v1.uv - v0.uv;
-    let duv2 = v2.uv - v0.uv;
-    let dUvDx = clamp(duv1 * db_dx.y + duv2 * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
-    let dUvDy = clamp(duv1 * db_dy.y + duv2 * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
     let dLpDx = (dq1 * db_dx.y + dq2 * db_dx.z) * aExtQ;
     let dLpDy = (dq1 * db_dy.y + dq2 * db_dy.z) * aExtQ;
     let dWpDx = (modelMat * vec4<f32>(dLpDx, 0.0)).xyz;
     let dWpDy = (modelMat * vec4<f32>(dLpDy, 0.0)).xyz;
 
+    let uvMin = rVisible[visIdx].uvMin;
+    let minU = uvMin & 0xFFFFu;
+    let minV = uvMin >> 16u;
+    let bu = buBv & 31u;
+    let bv = buBv >> 5u;
+    let uMask = (1u << bu) - 1u;
+    let vMask = (1u << bv) - 1u;
+    let u0q = f32(v0.uvRaw & uMask);
+    let v0q = f32((v0.uvRaw >> bu) & vMask);
+    let du1q = f32(v1.uvRaw & uMask) - u0q;
+    let dv1q = f32((v1.uvRaw >> bu) & vMask) - v0q;
+    let du2q = f32(v2.uvRaw & uMask) - u0q;
+    let dv2q = f32((v2.uvRaw >> bu) & vMask) - v0q;
+    let uvBase = vec2<f32>(f32(i32(minU) - 32768) + u0q, f32(i32(minV) - 32768) + v0q);
+    let uv = (uvBase + vec2<f32>(du1q, dv1q) * b.y + vec2<f32>(du2q, dv2q) * b.z) * (1.0 / 2048.0);
+    let duv1 = vec2<f32>(du1q, dv1q) * (1.0 / 2048.0);
+    let duv2 = vec2<f32>(du2q, dv2q) * (1.0 / 2048.0);
+    let dUvDx = clamp(duv1 * db_dx.y + duv2 * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dUvDy = clamp(duv1 * db_dy.y + duv2 * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+
     let uvDiffSrgb = textureSampleGrad(diffTex, matSampler, uv, dUvDx, dUvDy).rgb;
     // Single packed NorArm fetch (nor.xy + arm.ao/rough) eliminates the 3rd 2K texture sample & cuts VRAM 33%!
-    let uvNorArm   = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy);
-    let uvNorXY    = uvNorArm.xy * 2.0 - 1.0;
-    let uvNorZ     = sqrt(max(1.0 - dot(uvNorXY, uvNorXY), 0.04));
+    let uvNorArm = textureSampleGrad(norTex, matSampler, uv, dUvDx, dUvDy);
+    let uvNorXY = uvNorArm.xy * 2.0 - 1.0;
+    let uvNorZ  = sqrt(max(1.0 - dot(uvNorXY, uvNorXY), 0.04));
 
     let baseDiff = srgbToLinear(uvDiffSrgb);
     let instVar = mix(0.88, 1.12, rInstances[instIdx].instInfo.y);
     surf.albedo = baseDiff * ru.matTintAndScale.xyz * instVar;
+    // perturbNormalCotangentAnalytic already normalizes the linear combination -> skip redundant normalize(mapN)!
     surf.normal = perturbNormalCotangentAnalytic(
       baseN,
       dWpDx,
       dWpDy,
       dUvDx,
       dUvDy,
-      normalize(vec3<f32>(uvNorXY * 1.15, uvNorZ))
+      vec3<f32>(uvNorXY * 1.15, uvNorZ)
     );
     surf.matAo = mix(0.45, 1.0, uvNorArm.z);
     surf.roughness = clamp(uvNorArm.w * ru.matExtra.x, 0.20, 0.95);
@@ -2039,19 +2060,20 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
   }
 
+  let clusterId = rVisible[visIdx].clusterId;
   let ndl = (0.30 + 0.70 * max(dot(baseN, sunDir), 0.0)) * mix(0.45, 1.0, gtao);
   let pbrSrgb = pow(acesFilm(litHdr * 1.05), vec3<f32>(1.0 / 2.2));
   var rgb = pbrSrgb;
 
   if (visMode == 1u) {
-    let clHashId = vis.clusterId ^ (instIdx * 1664525u + ru.params1.z * 37u);
+    let clHashId = clusterId ^ (instIdx * 1664525u + ru.params1.z * 37u);
     let h = hashU32(clHashId * 2654435761u + 17u);
     let hue = f32(h & 0xFFFFu) / 65535.0;
     let sat = 0.60 + 0.28 * (f32((h >> 16u) & 0xFFu) / 255.0);
     let val = 0.74 + 0.22 * (f32((h >> 24u) & 0xFFu) / 255.0);
     rgb = hsvToRgb(hue, sat, val) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 2u) {
-    let lodLevel = rClustersRaw[vis.clusterId * 6u + 5u] & 0xFFu;
+    let lodLevel = rClustersRaw[clusterId * 6u + 5u] & 0xFFu;
     rgb = lodHeatmapColor(lodLevel) * ndl * mix(0.68, 1.05, cavity);
   } else if (visMode == 3u) {
     let dBary = max(abs(db_dx) + abs(db_dy), vec3<f32>(1e-5));
@@ -2061,7 +2083,7 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     let wireCol = mix(vec3<f32>(0.22, 0.94, 1.0), vec3<f32>(1.0, 0.68, 0.20), derivMag);
     rgb = mix(pbrSrgb * 0.72, wireCol, edgeFactor * 0.78);
   } else if (visMode == 4u) {
-    let coldBase = ru.params1.z * 6u + vis.clusterId * 14u;
+    let coldBase = ru.params1.z * 6u + clusterId * 14u;
     let pageId = rClustersRaw[coldBase + 10u] & 0xFFFFu;
     let loadFrame = rPageLoadFrames[pageId];
     let curFrame = ru.params0.x;

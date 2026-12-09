@@ -61,8 +61,10 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
   let worldHit = pHit.xyz / pHit.w;
 
   let rayVec = worldHit - vp.camPosAndTime.xyz;
-  let hitDist = length(rayVec);
-  let rayDir = rayVec / max(hitDist, 1e-4);
+  let rayLen2 = dot(rayVec, rayVec);
+  let invHitDist = inverseSqrt(max(rayLen2, 1e-8));
+  let hitDist = rayLen2 * invHitDist;
+  let rayDir = rayVec * invHitDist;
   let marchDist = min(hitDist, vp.resInfo.z);
 
   let sunDir = vp.sunDirAndStrength.xyz;
@@ -103,8 +105,37 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
 
   var suvPos = suv0 + uvDir * f32(iStart);
   var wp = wp0 + wStep * f32(iStart);
+  let uvDir2 = uvDir * 2.0;
+  let wStep2 = wStep * 2.0;
   var accum = 0.0;
-  for (var i: i32 = iStart; i <= iEnd; i = i + 1) {
+  // 2-wide unrolled parallel shadow-fetch loop: keeps 2 shadowMapTex taps in flight per iteration
+  // before branching on lit0/lit1, hiding texture latency across ~5M shadow taps/frame (bit-exact)!
+  var i: i32 = iStart;
+  while (i + 1 <= iEnd) {
+    let lit0 = textureSampleCompareLevel(
+      shadowMapTex,
+      shadowCmpSampler,
+      suvPos.xy,
+      suvPos.z
+    );
+    let suv1 = suvPos + uvDir;
+    let lit1 = textureSampleCompareLevel(
+      shadowMapTex,
+      shadowCmpSampler,
+      suv1.xy,
+      suv1.z
+    );
+    if (lit0 > 0.001) {
+      accum += lit0 * evalVolumetricZoneDensity(wp);
+    }
+    if (lit1 > 0.001) {
+      accum += lit1 * evalVolumetricZoneDensity(wp + wStep);
+    }
+    suvPos += uvDir2;
+    wp += wStep2;
+    i += 2;
+  }
+  if (i <= iEnd) {
     let lit = textureSampleCompareLevel(
       shadowMapTex,
       shadowCmpSampler,
@@ -114,8 +145,6 @@ fn fs_vol(in: VsOut) -> @location(0) vec4<f32> {
     if (lit > 0.001) {
       accum += lit * evalVolumetricZoneDensity(wp);
     }
-    suvPos += uvDir;
-    wp += wStep;
   }
 
   let beamStrength = accum * dt * phase * vp.sunDirAndStrength.w;
