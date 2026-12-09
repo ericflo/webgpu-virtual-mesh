@@ -79,6 +79,13 @@ const MAX_MAIN_CULL_WGS = CULL_WORK_MAIN_CHUNKS * CULL_WORK_CHUNK_WGS;
 const MAX_LOOK_CULL_WGS = CULL_WORK_LOOK_CHUNKS * CULL_WORK_CHUNK_WGS;
 const MAX_SHAD_CULL_WGS = CULL_WORK_SHAD_CHUNKS * CULL_WORK_CHUNK_WGS;
 
+// Legacy and optional pipelines share the scene shader. Compile each once if the
+// scene actually uses that path, so their compilation cannot delay initial streaming.
+function lazyPipeline<T extends GPUPipelineBase>(create: () => T): () => T {
+  let pipeline: T | undefined;
+  return () => pipeline ??= create();
+}
+
 interface SceneAssetGroup {
   groupIndex: number;
   globalInstOffset: number;
@@ -600,6 +607,7 @@ export class VirtualMeshSceneRenderer {
   private shadowCmpNearestSampler!: GPUSampler;
   private shadowMapTex!: GPUTexture;
   private shadowMapView!: GPUTextureView;
+  private static noiseLutData?: Uint8Array;
   private noiseLutTex!: GPUTexture;
   private noiseLutView!: GPUTextureView;
 
@@ -676,13 +684,13 @@ export class VirtualMeshSceneRenderer {
   private resetPhase2AllPipeline!: GPUComputePipeline;
   private cullAllPipeline!: GPUComputePipeline;
   private cullAllNoHizPipeline!: GPUComputePipeline;
-  private cullLookaheadAllPipeline!: GPUComputePipeline;
+  private getLookaheadPipeline!: () => GPUComputePipeline;
   private cullPhase2AllPipeline!: GPUComputePipeline;
   private cullShadowAllPipeline!: GPUComputePipeline;
-  private cullPipeline!: GPUComputePipeline;
-  private cullPhase2Pipeline!: GPUComputePipeline;
+  private getFallbackCullPipeline!: () => GPUComputePipeline;
+  private getFallbackPhase2Pipeline!: () => GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
-  private cullLookaheadRequestsPipeline!: GPUComputePipeline;
+  private getFallbackLookaheadPipeline!: () => GPUComputePipeline;
   private prepareTriCullPipeline!: GPUComputePipeline;
   private prepareTriCullP2Pipeline!: GPUComputePipeline;
   private triCullPipeline!: GPUComputePipeline;
@@ -702,11 +710,12 @@ export class VirtualMeshSceneRenderer {
   private shadowDepthPipeline!: GPURenderPipeline;
   private visMeshPipeline!: GPURenderPipeline;
   private prezFloorPipeline!: GPURenderPipeline;
-  private visResolveUvPipeline!: GPURenderPipeline;
-  private visResolveTriPipeline!: GPURenderPipeline;
+  private getFallbackUvPipeline!: () => GPURenderPipeline;
+  private getFallbackTriplanarPipeline!: () => GPURenderPipeline;
   private visResolveDebugPipeline!: GPURenderPipeline;
   private visResolveAllUvPipeline!: GPURenderPipeline;
   private visResolveAllTriPipeline!: GPURenderPipeline;
+  private prepareShadingPipelines!: () => Promise<void>;
   private mainFloorPipeline!: GPURenderPipeline;
   private skyPipeline!: GPURenderPipeline;
   private frustumPipeline!: GPURenderPipeline;
@@ -1071,7 +1080,7 @@ export class VirtualMeshSceneRenderer {
     // Pre-bake L2-hot 256x256 seamless periodic C2 gradient-noise LUT (rgba8unorm, 256KB — 2x full-rate TMU bilinear!):
     // .r = val in [0,1] (period=32), .gb = exact zero-bias analytical (dVal/dx, dVal/dy) in [-1.5, +1.5], .a = 2x-freq octave (period=64)
     const lutSize = 256;
-    const lutData = this.buildPeriodicNoiseLutU8(lutSize, 32, 64);
+    const lutData = VirtualMeshSceneRenderer.noiseLutData ??= this.buildPeriodicNoiseLutU8(lutSize, 32, 64);
     this.noiseLutTex = device.createTexture({
       label: 'vgm-scene-noise-lut-256',
       size: { width: lutSize, height: lutSize },
@@ -1487,11 +1496,11 @@ export class VirtualMeshSceneRenderer {
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_scene_all', constants: { SPEC_ENABLE_HIZ: 0 } },
     });
-    this.cullLookaheadAllPipeline = device.createComputePipeline({
+    this.getLookaheadPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull-lookahead-all',
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
-    });
+    }));
     this.cullPhase2AllPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull-phase2-all',
       layout: cullAllLayout,
@@ -1502,26 +1511,26 @@ export class VirtualMeshSceneRenderer {
       layout: cullAllLayout,
       compute: { module: cullAllMod, entryPoint: 'cull_shadow_all' },
     });
-    this.cullPipeline = device.createComputePipeline({
+    this.getFallbackCullPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene' },
-    });
-    this.cullPhase2Pipeline = device.createComputePipeline({
+    }));
+    this.getFallbackPhase2Pipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull-phase2',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_scene_phase2' },
-    });
+    }));
     this.cullWarmupRequestsPipeline = device.createComputePipeline({
       label: 'vgm-scene-cull-warmup-requests',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_warmup_requests' },
     });
-    this.cullLookaheadRequestsPipeline = device.createComputePipeline({
+    this.getFallbackLookaheadPipeline = lazyPipeline(() => device.createComputePipeline({
       label: 'vgm-scene-cull-lookahead-requests',
       layout: computeLayout,
       compute: { module: sceneMod, entryPoint: 'cull_lookahead_requests' },
-    });
+    }));
     const prepareTriCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.prepareTriCullBGL] });
     const triCullLayout = device.createPipelineLayout({ bindGroupLayouts: [this.triCullBGL] });
     this.prepareTriCullPipeline = device.createComputePipeline({
@@ -1682,15 +1691,15 @@ export class VirtualMeshSceneRenderer {
           depthCompare: 'always',
         },
       });
-    this.visResolveUvPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-uv', true, false);
-    this.visResolveTriPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-tri', false, false);
+    this.getFallbackUvPipeline = lazyPipeline(() => makeVisResolvePipeline('vgm-scene-vis-tile-resolve-uv', true, false));
+    this.getFallbackTriplanarPipeline = lazyPipeline(() => makeVisResolvePipeline('vgm-scene-vis-tile-resolve-tri', false, false));
     this.visResolveDebugPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-debug', false, true);
 
     const visResolveAllLayout = device.createPipelineLayout({
       bindGroupLayouts: [this.visResolveAllBGL, this.lightBGL],
     });
     const makeVisResolveAllPipeline = (label: string, hasUvs: boolean) =>
-      device.createRenderPipeline({
+      device.createRenderPipelineAsync({
         label,
         layout: visResolveAllLayout,
         vertex: {
@@ -1711,43 +1720,63 @@ export class VirtualMeshSceneRenderer {
           depthCompare: 'always',
         },
       });
-    this.visResolveAllUvPipeline = makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-uv', true);
-    this.visResolveAllTriPipeline = makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-tri', false);
-
-    this.mainFloorPipeline = device.createRenderPipeline({
-      label: 'vgm-scene-main-floor-hdr',
-      layout: lightOnlyLayout,
-      vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
-      fragment: {
-        module: sceneMod,
-        entryPoint: 'fs_scene_floor',
-        constants: { SPEC_PROCEDURAL_FLOOR: this.scene.shaderHooks?.proceduralFloor ? 1 : 0 },
-        targets: [{ format: this.hdrFormat }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: false,
-        depthCompare: 'equal',
-      },
-    });
-
-    this.skyPipeline = device.createRenderPipeline({
-      label: 'vgm-scene-sky-hdr',
-      layout: lightOnlyLayout,
-      vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
-      fragment: {
-        module: sceneMod,
-        entryPoint: 'fs_scene_sky',
-        targets: [{ format: this.hdrFormat }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: false,
-        depthCompare: 'equal',
-      },
-    });
+    // Compile the active shading paths in parallel with the asset fetches and image decoding.
+    this.prepareShadingPipelines = async () => {
+      [
+        this.visResolveAllUvPipeline,
+        this.visResolveAllTriPipeline,
+        this.mainFloorPipeline,
+        this.skyPipeline,
+        this.volMarchPipeline,
+      ] = await Promise.all([
+        makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-uv', true),
+        makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-tri', false),
+        device.createRenderPipelineAsync({
+          label: 'vgm-scene-main-floor-hdr',
+          layout: lightOnlyLayout,
+          vertex: { module: sceneMod, entryPoint: 'vs_scene_floor' },
+          fragment: {
+            module: sceneMod,
+            entryPoint: 'fs_scene_floor',
+            constants: { SPEC_PROCEDURAL_FLOOR: this.scene.shaderHooks?.proceduralFloor ? 1 : 0 },
+            targets: [{ format: this.hdrFormat }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: false,
+            depthCompare: 'equal',
+          },
+        }),
+        device.createRenderPipelineAsync({
+          label: 'vgm-scene-sky-hdr',
+          layout: lightOnlyLayout,
+          vertex: { module: sceneMod, entryPoint: 'vs_scene_sky' },
+          fragment: {
+            module: sceneMod,
+            entryPoint: 'fs_scene_sky',
+            targets: [{ format: this.hdrFormat }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: false,
+            depthCompare: 'equal',
+          },
+        }),
+        device.createRenderPipelineAsync({
+          label: 'vgm-scene-vol-march',
+          layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
+          vertex: { module: volMod, entryPoint: 'vs_vol' },
+          fragment: {
+            module: volMod,
+            entryPoint: 'fs_vol',
+            targets: [{ format: 'r16float' }],
+          },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+        }),
+      ]);
+    };
 
     this.frustumPipeline = device.createRenderPipeline({
       label: 'vgm-scene-frustum-lines',
@@ -1781,18 +1810,6 @@ export class VirtualMeshSceneRenderer {
         depthWriteEnabled: false,
         depthCompare: 'equal',
       },
-    });
-
-    this.volMarchPipeline = device.createRenderPipeline({
-      label: 'vgm-scene-vol-march',
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.volMarchBGL] }),
-      vertex: { module: volMod, entryPoint: 'vs_vol' },
-      fragment: {
-        module: volMod,
-        entryPoint: 'fs_vol',
-        targets: [{ format: 'r16float' }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'none' },
     });
   }
 
@@ -1872,7 +1889,7 @@ export class VirtualMeshSceneRenderer {
       }
     })();
 
-    const [validMetas] = await Promise.all([metaPromise, texPromise]);
+    const [validMetas] = await Promise.all([metaPromise, texPromise, this.prepareShadingPipelines()]);
     if (this.destroyed) return;
 
     // GPU-pack (nor.xy, arm.rg) into ONE mipmapped rgba8unorm texture per UV material:
@@ -5242,7 +5259,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       if (mainFallbackGroups.length > 0) {
-        cullPass.setPipeline(this.cullPipeline);
+        cullPass.setPipeline(this.getFallbackCullPipeline());
         for (let i = 0; i < mainFallbackGroups.length; i++) {
           const g = mainFallbackGroups[i];
           const mvc = mainVisCounts[g.groupIndex];
@@ -5256,7 +5273,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       // Optional GPU-driven spatial lookahead prefetch (unified single-dispatch on feedback frames only!)
       if (runLookahead && anyLookaheadVis) {
         if (totalLookWgs > 0 && this.lookCullAllBGs.length > 0) {
-          cullPass.setPipeline(this.cullLookaheadAllPipeline);
+          cullPass.setPipeline(this.getLookaheadPipeline());
           for (let offset = 0, c = 0; offset < totalLookWgs; offset += CULL_WORK_CHUNK_WGS, c++) {
             const count = Math.min(CULL_WORK_CHUNK_WGS, totalLookWgs - offset);
             cullPass.setBindGroup(0, this.lookCullAllBGs[c]);
@@ -5264,7 +5281,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           }
         }
         if (lookFallbackGroups.length > 0) {
-          cullPass.setPipeline(this.cullLookaheadRequestsPipeline);
+          cullPass.setPipeline(this.getFallbackLookaheadPipeline());
           for (let i = 0; i < lookFallbackGroups.length; i++) {
             const g = lookFallbackGroups[i];
             const lvc = lookVisCounts[g.groupIndex];
@@ -5287,7 +5304,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
           }
         } else {
-          cullPass.setPipeline(this.cullPipeline);
+          cullPass.setPipeline(this.getFallbackCullPipeline());
           for (const g of this.groups) {
             const svc = shadVisCounts[g.groupIndex];
             const swg = shadMaxWgX[g.groupIndex];
@@ -5426,7 +5443,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
       }
       if (mainFallbackGroups.length > 0) {
-        p2CullPass.setPipeline(this.cullPhase2Pipeline);
+        p2CullPass.setPipeline(this.getFallbackPhase2Pipeline());
         for (let i = 0; i < mainFallbackGroups.length; i++) {
           const g = mainFallbackGroups[i];
           const mvc = mainVisCounts[g.groupIndex];
@@ -5575,13 +5592,13 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         mainPass.drawIndirect(targets.tileIndirectBuf, 16);
       }
     } else if (settings.visMode === 0) {
-      mainPass.setPipeline(this.visResolveUvPipeline);
+      mainPass.setPipeline(this.getFallbackUvPipeline());
       for (const g of this.groups) {
         if (!groupInFrustum[g.groupIndex] || !g.spec.hasUvs) continue;
         mainPass.setBindGroup(0, g.mainRenderBG);
         mainPass.drawIndirect(targets.tileIndirectBuf, g.groupIndex * 16);
       }
-      mainPass.setPipeline(this.visResolveTriPipeline);
+      mainPass.setPipeline(this.getFallbackTriplanarPipeline());
       for (const g of this.groups) {
         if (!groupInFrustum[g.groupIndex] || g.spec.hasUvs) continue;
         mainPass.setBindGroup(0, g.mainRenderBG);

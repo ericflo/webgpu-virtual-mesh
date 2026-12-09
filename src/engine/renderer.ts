@@ -87,6 +87,7 @@ interface HizPyramidResources {
   hizTex: GPUTexture;
   hizFullView: GPUTextureView;
   mipParamBuffers: GPUBuffer[];
+  mip0Pipeline: GPUComputePipeline;
   mip0BindGroup: GPUBindGroup;
   hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>;
 }
@@ -125,6 +126,7 @@ export class VirtualMeshRenderer {
   private uniformArrayBuf = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
   private uniformF32 = new Float32Array(this.uniformArrayBuf);
   private uniformU32 = new Uint32Array(this.uniformArrayBuf);
+  private uploadedUniforms = new Uint32Array(UNIFORM_BUFFER_SIZE / 4);
 
   private clusterMetaBuffer: GPUBuffer | null = null;
   private visibleClustersBuffer: GPUBuffer | null = null;
@@ -149,6 +151,7 @@ export class VirtualMeshRenderer {
   private preparePhase2Pipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
+  private hizMip0FourPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
@@ -300,6 +303,7 @@ export class VirtualMeshRenderer {
   }
 
   private createSharedBuffersAndPipelines(): void {
+    this.uploadedUniforms.fill(0);
     this.uniformBuffer = this.device.createBuffer({
       label: 'vgm-uniforms',
       size: UNIFORM_BUFFER_SIZE,
@@ -458,6 +462,11 @@ export class VirtualMeshRenderer {
       label: 'vgm-hiz-mip0',
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
       compute: { module: hizModule, entryPoint: 'build_mip0' },
+    });
+    this.hizMip0FourPipeline = this.device.createComputePipeline({
+      label: 'vgm-hiz-mip0-four',
+      layout: 'auto',
+      compute: { module: hizModule, entryPoint: 'build_mip0_4' },
     });
     this.hizReducePipeline = this.device.createComputePipeline({
       label: 'vgm-hiz-reduce',
@@ -648,18 +657,30 @@ export class VirtualMeshRenderer {
     };
 
     const p0 = makeParamBuf(width, height, hizW0, hizH0);
+    // The fused kernel writes four complete mips per 8x8 workgroup.
+    // Both base dimensions are powers of two, so 8 or larger is exactly divisible.
+    const fourMips = hizW0 >= 8 && hizH0 >= 8;
+    const mip0Pipeline = fourMips ? this.hizMip0FourPipeline : this.hizMip0Pipeline;
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: p0 } },
+      { binding: 1, resource: depthView },
+      { binding: 2, resource: mipViews[0] },
+    ];
+    if (fourMips) {
+      entries.push(
+        { binding: 4, resource: mipViews[1] },
+        { binding: 5, resource: mipViews[2] },
+        { binding: 6, resource: mipViews[3] }
+      );
+    }
     const mip0BindGroup = this.device.createBindGroup({
       label: 'vgm-hiz-mip0-bg',
-      layout: this.hizMip0BGL,
-      entries: [
-        { binding: 0, resource: { buffer: p0 } },
-        { binding: 1, resource: depthView },
-        { binding: 2, resource: mipViews[0] },
-      ],
+      layout: mip0Pipeline.getBindGroupLayout(0),
+      entries,
     });
 
     const hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
-    for (let m = 1; m < mipCount; ) {
+    for (let m = fourMips ? 4 : 1; m < mipCount; ) {
       const dst1 = mipSizes[m];
       if (m + 3 < mipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
         hizSteps.push({
@@ -710,6 +731,7 @@ export class VirtualMeshRenderer {
       hizTex,
       hizFullView,
       mipParamBuffers,
+      mip0Pipeline,
       mip0BindGroup,
       hizSteps,
     };
@@ -728,7 +750,7 @@ export class VirtualMeshRenderer {
   }
 
   private encodeBuildHiZ(pass: GPUComputePassEncoder, hiz: HizPyramidResources): void {
-    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setPipeline(hiz.mip0Pipeline);
     pass.setBindGroup(0, hiz.mip0BindGroup);
     pass.dispatchWorkgroups(Math.ceil(hiz.hizW0 / 8), Math.ceil(hiz.hizH0 / 8));
 
@@ -1090,7 +1112,7 @@ export class VirtualMeshRenderer {
     hiz: HizPyramidResources,
     usePrevHiZ: boolean,
     skipPhase2 = false
-  ): void {
+  ): number {
     const meta = this.meta!;
     const f32 = this.uniformF32;
     const u32 = this.uniformU32;
@@ -1171,7 +1193,19 @@ export class VirtualMeshRenderer {
     u32[138] = this.bucketCaps[2];
     u32[139] = this.bucketCaps[3];
 
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
+    // A stationary frame usually changes only the frame counter and time.
+    // Compare bits so matrix, pool and reference-capture changes are included.
+    const previous = this.uploadedUniforms;
+    let first = 0;
+    let end = u32.length;
+    while (first < end && u32[first] === previous[first]) first++;
+    if (first === end) return 0;
+    while (u32[end - 1] === previous[end - 1]) end--;
+    const offset = first * 4;
+    const size = (end - first) * 4;
+    this.device.queue.writeBuffer(this.uniformBuffer, offset, this.uniformArrayBuf, offset, size);
+    previous.set(u32);
+    return size;
   }
 
   private readonly sceneEncoderDesc: GPUCommandEncoderDescriptor = { label: 'vgm-scene-frame' };
@@ -1269,9 +1303,6 @@ export class VirtualMeshRenderer {
     this.frameIndex++;
 
     const uploadStats = this.streaming.flushReadyInstalls(this.frameIndex);
-    this.lastCpuToGpuBytes = UNIFORM_BUFFER_SIZE + uploadStats.bytesUploaded;
-    this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
-    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
     const doTwoPhaseHiZ =
       this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;
@@ -1307,7 +1338,10 @@ export class VirtualMeshRenderer {
     }
     const runPhase2 = doTwoPhaseHiZ && this.stationarySteadyFrames < 2;
 
-    this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    const uniformBytes = this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    this.lastCpuToGpuBytes = uniformBytes + uploadStats.bytesUploaded;
+    this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
+    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
     const canvasView = this.context.getCurrentTexture().createView();
     const colorView = canvasView;
