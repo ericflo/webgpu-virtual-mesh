@@ -1258,6 +1258,18 @@ fn cull_scene_phase2(
 @group(0) @binding(9) var matSampler: sampler;
 @group(0) @binding(11) var<storage, read> rInstMvpNorm: array<mat4x4<f32>>;
 @group(0) @binding(12) var<storage, read> rSurvTris: array<vec2<u32>>;
+// Unified texture_2d_array VisBuffer resolve bindings (2-draw UV+Triplanar resolve, 0 cross-asset tile overdraw!)
+struct SceneGroupMatMeta {
+  aabbMinAndFlags: vec4<f32>,    // xyz = aabbMin, w = bitcast<f32>(hasUvs | (pos15<<1) | (diffLayer<<8) | (norLayer<<16))
+  aabbExtentAndRough: vec4<f32>, // xyz = aabbExtent, w = roughnessScale
+  matTintAndScale: vec4<f32>,    // xyz = albedoTint, w = triplanarScale
+};
+struct SceneAllMatMeta {
+  groups: array<SceneGroupMatMeta, 64>,
+};
+@group(0) @binding(13) var<uniform> rAllMatMeta: SceneAllMatMeta;
+@group(0) @binding(14) var diffTexArr: texture_2d_array<f32>;
+@group(0) @binding(15) var norTexArr: texture_2d_array<f32>;
 
 @group(1) @binding(0) var<uniform> clight: SceneLightUniforms;
 @group(1) @binding(1) var shadowMapTex: texture_depth_2d;
@@ -2097,6 +2109,253 @@ fn fs_vis_tile(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> 
     rgb = surf.normal * 0.5 + 0.5;
   }
   return vec4<f32>(rgb, 1.0);
+}
+
+// =========================================================================
+// UNIFIED 2-DRAW TEXTURE_2D_ARRAY DEFERRED VISIBILITY BUFFER TILE RESOLVE
+// Shades ALL UV assets in 1 drawIndirect and ALL Triplanar assets in 1 drawIndirect:
+// eliminates 30+ per-asset drawIndirect/setBindGroup calls & 100% of cross-asset 8x8 tile overdraw!
+// =========================================================================
+@vertex
+fn vs_vis_tile_all(
+  @builtin(vertex_index) vid: u32,
+  @builtin(instance_index) instIdx: u32
+) -> @builtin(position) vec4<f32> {
+  let W = max(clight.viewportAndVis.x, 1.0);
+  let H = max(clight.viewportAndVis.y, 1.0);
+  let tilesX = (u32(W) + 7u) >> 3u;
+  let tilesY = (u32(H) + 7u) >> 3u;
+  let slot = select(1u, 0u, SPEC_HAS_UVS);
+  let packed = visTileList[slot * (tilesX * tilesY) + instIdx];
+  let tx = packed >> 16u;
+  let ty = packed & 0xFFFFu;
+
+  let px0 = f32(tx * 8u);
+  let py0 = f32(ty * 8u);
+  let px1 = min(W, px0 + 8.0);
+  let py1 = min(H, py0 + 8.0);
+
+  let xL = (px0 / W) * 2.0 - 1.0;
+  let xR = (px1 / W) * 2.0 - 1.0;
+  let yT = 1.0 - (py0 / H) * 2.0;
+  let yB = 1.0 - (py1 / H) * 2.0;
+
+  let corners = array<vec2<f32>, 6>(
+    vec2<f32>(xL, yT),
+    vec2<f32>(xL, yB),
+    vec2<f32>(xR, yB),
+    vec2<f32>(xL, yT),
+    vec2<f32>(xR, yB),
+    vec2<f32>(xR, yT)
+  );
+  let p = corners[vid];
+  return vec4<f32>(p.x, p.y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_vis_tile_all(@builtin(position) clipPos: vec4<f32>) -> @location(0) vec4<f32> {
+  let px = vec2<i32>(clipPos.xy);
+  let visRaw = textureLoad(visTex, px, 0).r;
+  if (visRaw == 0u) {
+    discard;
+  }
+  let groupIdx = (visRaw >> 26u) - 1u;
+  let gFlags = bitcast<u32>(rAllMatMeta.groups[groupIdx].aabbMinAndFlags.w);
+  if (((gFlags & 1u) != 0u) != SPEC_HAS_UVS) {
+    discard;
+  }
+
+  let visIdx = (visRaw >> 7u) & 0x7FFFFu;
+  let triIdx = visRaw & 0x7Fu;
+  let globalInstAndVert = rVisible[visIdx].globalInstAndVert;
+  let instAndTri = rVisible[visIdx].instAndTri;
+  let dataBaseWord = rVisible[visIdx].dataBaseWord;
+  let h0 = rVisible[visIdx].h0;
+  let h1 = rVisible[visIdx].h1;
+  let h2p = rVisible[visIdx].h2Packed;
+  let globalInstIdx = globalInstAndVert & 0x3FFFu;
+  let buBv = ((globalInstAndVert >> 23u) & 31u) | (((instAndTri >> 25u) & 31u) << 5u);
+
+  let minX = h0 & 0xFFFFu;
+  let minY = h0 >> 16u;
+  let minZ = h1 & 0xFFFFu;
+  let bx = (h1 >> 16u) & 31u;
+  let by = (h1 >> 21u) & 31u;
+  let bz = (h1 >> 26u) & 31u;
+  let idxBits = h2p & 15u;
+  let triDeltaBits = (h2p >> 4u) & 15u;
+  let vertBits = (h2p >> 8u) & 255u;
+  let triBitOff = h2p >> 16u;
+
+  let triBits = idxBits + 2u * triDeltaBits;
+  let tBitPos = triBitOff + triIdx * triBits;
+  let tRaw = readPoolU32(dataBaseWord, tBitPos);
+  let i0 = tRaw & ((1u << idxBits) - 1u);
+  let dMask = (1u << triDeltaBits) - 1u;
+  let i1 = i0 + ((tRaw >> idxBits) & dMask);
+  let i2 = i0 + ((tRaw >> (idxBits + triDeltaBits)) & dMask);
+
+  let v0 = decodeSingleClusterVertPacked(dataBaseWord, i0, vertBits, minX, minY, minZ, bx, by, bz, SPEC_HAS_UVS);
+  let v1 = decodeSingleClusterVertPacked(dataBaseWord, i1, vertBits, minX, minY, minZ, bx, by, bz, SPEC_HAS_UVS);
+  let v2 = decodeSingleClusterVertPacked(dataBaseWord, i2, vertBits, minX, minY, minZ, bx, by, bz, SPEC_HAS_UVS);
+
+  let mvpQ = rInstMvpNorm[globalInstIdx];
+  let c0 = mvpQ * vec4<f32>(v0.qPos, 1.0);
+  let c1 = mvpQ * vec4<f32>(v1.qPos, 1.0);
+  let c2 = mvpQ * vec4<f32>(v2.qPos, 1.0);
+
+  let invWH = vec2<f32>(1.0 / max(clight.viewportAndVis.x, 1.0), 1.0 / max(clight.viewportAndVis.y, 1.0));
+  let screenUv = clamp(clipPos.xy * invWH, vec2<f32>(0.001), vec2<f32>(0.999));
+  let ndc = vec2<f32>(screenUv.x * 2.0 - 1.0, 1.0 - screenUv.y * 2.0);
+  let dX = 2.0 * invWH.x;
+  let dY = -2.0 * invWH.y;
+
+  let q0 = c0.xy - ndc * c0.w;
+  let q1 = c1.xy - ndc * c1.w;
+  let q2 = c2.xy - ndc * c2.w;
+  let a0 = q1.x * q2.y - q1.y * q2.x;
+  let a1 = q2.x * q0.y - q2.y * q0.x;
+  let a2 = q0.x * q1.y - q0.y * q1.x;
+  let s = a0 + a1 + a2;
+  let invS = select(0.0, 1.0 / s, abs(s) > 1e-12);
+  let bRaw = vec3<f32>(a0, a1, a2) * invS;
+
+  let daDx = vec3<f32>(
+    c1.y * c2.w - c1.w * c2.y,
+    c2.y * c0.w - c2.w * c0.y,
+    c0.y * c1.w - c0.w * c1.y
+  ) * dX;
+  let daDy = vec3<f32>(
+    c1.w * c2.x - c1.x * c2.w,
+    c2.w * c0.x - c2.x * c0.w,
+    c0.w * c1.x - c0.x * c1.w
+  ) * dY;
+  let db_dx = (daDx - bRaw * (daDx.x + daDx.y + daDx.z)) * invS;
+  let db_dy = (daDy - bRaw * (daDy.x + daDy.y + daDy.z)) * invS;
+  var b = clamp(bRaw, vec3<f32>(0.0), vec3<f32>(1.0));
+  b = b / max(b.x + b.y + b.z, 1e-6);
+
+  // Load 48B L0-constant group material metadata AFTER mvpQ & barycentrics die -> minimal live VGPRs!
+  let gMeta = rAllMatMeta.groups[groupIdx];
+  let invPosMax = select(1.0 / 16383.0, 1.0 / 32767.0, (gFlags & 2u) != 0u);
+  let aExtQ = gMeta.aabbExtentAndRough.xyz * invPosMax;
+  let dq1 = v1.qPos - v0.qPos;
+  let dq2 = v2.qPos - v0.qPos;
+  let qPos = v0.qPos + dq1 * b.y + dq2 * b.z;
+  let localPos = gMeta.aabbMinAndFlags.xyz + qPos * aExtQ;
+
+  let n0 = decodeOctNormalU32(v0.ncRaw);
+  let dn1 = decodeOctNormalU32(v1.ncRaw) - n0;
+  let dn2 = decodeOctNormalU32(v2.ncRaw) - n0;
+  let localN = n0 + dn1 * b.y + dn2 * b.z;
+  let dNDx = dn1 * db_dx.y + dn2 * db_dx.z;
+  let dNDy = dn1 * db_dy.y + dn2 * db_dy.z;
+  let normVar = 0.24 * (dot(dNDx, dNDx) + dot(dNDy, dNDy));
+  let nm0 = rInstances[globalInstIdx].normalMat[0].xyz;
+  let nm1 = rInstances[globalInstIdx].normalMat[1].xyz;
+  let nm2 = rInstances[globalInstIdx].normalMat[2].xyz;
+  let baseN = normalize(nm0 * localN.x + nm1 * localN.y + nm2 * localN.z);
+  var cavity = 1.0;
+  if (!SPEC_HAS_UVS) {
+    let cav0 = f32((v0.ncRaw >> 16u) & 63u);
+    let cav1 = f32((v1.ncRaw >> 16u) & 63u);
+    let cav2 = f32((v2.ncRaw >> 16u) & 63u);
+    cavity = (cav0 + (cav1 - cav0) * b.y + (cav2 - cav0) * b.z) * (1.0 / 63.0);
+  }
+
+  let modelMat = rInstances[globalInstIdx].model;
+  let worldPos = (modelMat * vec4<f32>(localPos, 1.0)).xyz;
+  let sunDir = clight.sunDirAndShadow.xyz;
+  let diffLayer = (gFlags >> 8u) & 255u;
+  let norLayer = (gFlags >> 16u) & 255u;
+
+  var surf: SceneSurface;
+  if (SPEC_HAS_UVS) {
+    let dLpDx = (dq1 * db_dx.y + dq2 * db_dx.z) * aExtQ;
+    let dLpDy = (dq1 * db_dy.y + dq2 * db_dy.z) * aExtQ;
+    let dWpDx = (modelMat * vec4<f32>(dLpDx, 0.0)).xyz;
+    let dWpDy = (modelMat * vec4<f32>(dLpDy, 0.0)).xyz;
+
+    let uvMin = rVisible[visIdx].uvMin;
+    let minU = uvMin & 0xFFFFu;
+    let minV = uvMin >> 16u;
+    let bu = buBv & 31u;
+    let bv = buBv >> 5u;
+    let uMask = (1u << bu) - 1u;
+    let vMask = (1u << bv) - 1u;
+    let u0q = f32(v0.uvRaw & uMask);
+    let v0q = f32((v0.uvRaw >> bu) & vMask);
+    let du1q = f32(v1.uvRaw & uMask) - u0q;
+    let dv1q = f32((v1.uvRaw >> bu) & vMask) - v0q;
+    let du2q = f32(v2.uvRaw & uMask) - u0q;
+    let dv2q = f32((v2.uvRaw >> bu) & vMask) - v0q;
+    let uvBase = vec2<f32>(f32(i32(minU) - 32768) + u0q, f32(i32(minV) - 32768) + v0q);
+    let uv = (uvBase + vec2<f32>(du1q, dv1q) * b.y + vec2<f32>(du2q, dv2q) * b.z) * (1.0 / 2048.0);
+    let duv1 = vec2<f32>(du1q, dv1q) * (1.0 / 2048.0);
+    let duv2 = vec2<f32>(du2q, dv2q) * (1.0 / 2048.0);
+    let dUvDx = clamp(duv1 * db_dx.y + duv2 * db_dx.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+    let dUvDy = clamp(duv1 * db_dy.y + duv2 * db_dy.z, vec2<f32>(-0.25), vec2<f32>(0.25));
+
+    let uvDiffSrgb = textureSampleGrad(diffTexArr, matSampler, uv, diffLayer, dUvDx, dUvDy).rgb;
+    let uvNorArm = textureSampleGrad(norTexArr, matSampler, uv, norLayer, dUvDx, dUvDy);
+    let uvNorXY = uvNorArm.xy * 2.0 - 1.0;
+    let uvNorZ  = sqrt(max(1.0 - dot(uvNorXY, uvNorXY), 0.04));
+
+    let baseDiff = srgbToLinear(uvDiffSrgb);
+    let instVar = mix(0.88, 1.12, rInstances[globalInstIdx].instInfo.y);
+    surf.albedo = baseDiff * gMeta.matTintAndScale.xyz * instVar;
+    surf.normal = perturbNormalCotangentAnalytic(
+      baseN,
+      dWpDx,
+      dWpDy,
+      dUvDx,
+      dUvDy,
+      vec3<f32>(uvNorXY * 1.15, uvNorZ)
+    );
+    surf.matAo = mix(0.45, 1.0, uvNorArm.z);
+    surf.roughness = clamp(uvNorArm.w * gMeta.aabbExtentAndRough.w, 0.20, 0.95);
+    surf = modifySceneUvSurface(surf, worldPos);
+  } else {
+    let n2 = baseN * baseN;
+    let wRaw = n2 * n2;
+    let wPruned = select(vec3<f32>(0.0), wRaw, wRaw > vec3<f32>(0.015 * (wRaw.x + wRaw.y + wRaw.z)));
+    let wSum = wPruned / max(wPruned.x + wPruned.y + wPruned.z, 1e-4);
+    let ts = gMeta.matTintAndScale.w;
+    let dLpDx = clamp((dq1 * db_dx.y + dq2 * db_dx.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
+    let dLpDy = clamp((dq1 * db_dy.y + dq2 * db_dy.z) * (aExtQ * ts), vec3<f32>(-0.25), vec3<f32>(0.25));
+
+    var triDiffSrgb = vec3<f32>(0.0);
+    var triPerturb = vec3<f32>(0.0);
+    if (wSum.x > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTexArr, matSampler, localPos.zy * ts, diffLayer, dLpDx.zy, dLpDy.zy).rgb * wSum.x;
+      let txN = textureSampleGrad(norTexArr, matSampler, localPos.zy * ts, norLayer, dLpDx.zy, dLpDy.zy).xy * 2.0 - 1.0;
+      triPerturb.y += txN.y * wSum.x;
+      triPerturb.z += txN.x * wSum.x;
+    }
+    if (wSum.y > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTexArr, matSampler, localPos.xz * ts, diffLayer, dLpDx.xz, dLpDy.xz).rgb * wSum.y;
+      let tyN = textureSampleGrad(norTexArr, matSampler, localPos.xz * ts, norLayer, dLpDx.xz, dLpDy.xz).xy * 2.0 - 1.0;
+      triPerturb.x += tyN.x * wSum.y;
+      triPerturb.z += tyN.y * wSum.y;
+    }
+    if (wSum.z > 0.0) {
+      triDiffSrgb += textureSampleGrad(diffTexArr, matSampler, localPos.xy * ts, diffLayer, dLpDx.xy, dLpDy.xy).rgb * wSum.z;
+      let tzN = textureSampleGrad(norTexArr, matSampler, localPos.xy * ts, norLayer, dLpDx.xy, dLpDy.xy).xy * 2.0 - 1.0;
+      triPerturb.x += tzN.x * wSum.z;
+      triPerturb.y += tzN.y * wSum.z;
+    }
+
+    let stoneGrain = srgbToLinear(triDiffSrgb);
+    let c01 = clamp(cavity, 0.0, 1.0);
+    let cavPow = c01 * mix(sqrt(c01), c01, 0.30);
+    surf = buildSceneTriplanarSurface(baseN, stoneGrain, triPerturb, cavity, cavPow, gMeta.matTintAndScale.xyz, gMeta.aabbExtentAndRough.w);
+  }
+
+  let gtao = textureSampleLevel(gtaoTex, clampSampler, screenUv, 0.0).r;
+  let sunVis = sampleSceneShadowPCF(worldPos, baseN, sunDir, clipPos.xy);
+  let aoCombined = clamp(gtao * surf.matAo, 0.08, 1.0);
+  let litHdr = shadeSceneSurfaceCore(worldPos, surf.normal, surf.albedo, surf.roughness, aoCombined, sunVis, normVar);
+  return vec4<f32>(max(litHdr, vec3<f32>(0.0)), 1.0);
 }
 
 // =========================================================================

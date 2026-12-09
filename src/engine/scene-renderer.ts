@@ -51,10 +51,13 @@ fn evalVolumetricZoneDensity(wp: vec3<f32>) -> f32 {
 const INST_UNIFORM_BYTES = 1088; // 272 floats exact (prevView, prevProj, hizInfo, visInstMeta, visInstPack u16[128], visInstMaxWgX u16[128], curView, curProj)
 const INST_UNIFORM_STRIDE = 1280; // 256-byte aligned slice stride in coalesced allInstUniformBuf!
 const LIGHT_UNIFORM_BYTES = 304; // 76 floats exact (includes sceneParams + extraParams0..2!)
+const LIGHT_UNIFORM_STRIDE = 512; // 256-byte aligned stride in coalesced frameLightVolBuf!
 const GTAO_PARAM_BYTES = 96; // 24 floats exact
 const GTAO_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced gtaoAllUBuf!
 const VOL_PARAM_BYTES = 192; // 48 floats exact (includes beamColorAndTheme!)
+const FRAME_LIGHT_VOL_BYTES = LIGHT_UNIFORM_STRIDE + 256; // 768B: lightUniform [0..304) + volParam [512..704) in 1 writeBuffer!
 const TRI_CULL_PARAM_BYTES = 32; // 8 words exact
+const SCENE_MAT_META_STRIDE = 48; // 3 x vec4 per asset group in L0-constant rAllMatMeta uniform buffer!
 const CTRL_GLOBAL_BYTES = 64; // GlobalVisControl header in allMainCtrlBuf / allShadowCtrlBuf
 const CTRL_GROUP_BYTES = 128; // SceneControlBlock stride per asset group
 const MAX_GLOBAL_VIS_CLUSTERS = 262_144; // 8.0 MB shared visible cluster pool (handles 4K/HiDPI & zero-cull bursts)
@@ -137,9 +140,11 @@ interface SceneAssetGroup {
   maxWgForLod: Uint32Array;
   shadowBucketOffsets: number[];
   totalClusterWgX: number;
-  // Shared deduplicated textures
+  // Shared deduplicated textures & views (single-layer 2d views into packed texture_2d_array when unified!)
   diffTex: GPUTexture;
   norTex: GPUTexture; // UV: packed (nor.x, nor.y, arm.ao, arm.rough); Triplanar: (nor.x, nor.y)
+  diffView: GPUTextureView;
+  norView: GPUTextureView;
   // Bind groups (rebuilt on pool resize)
   mainComputeBG: GPUBindGroup;
   shadowComputeBG: GPUBindGroup;
@@ -231,6 +236,7 @@ async function uploadBaseMipTexture2D(
     format: 'rgba8unorm',
     usage:
       GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_SRC |
       GPUTextureUsage.COPY_DST |
       GPUTextureUsage.RENDER_ATTACHMENT,
   });
@@ -323,6 +329,135 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     }
   }
   device.queue.submit([enc.finish()]);
+}
+
+function packTexturesInto2DArray(
+  device: GPUDevice,
+  label: string,
+  textures: GPUTexture[],
+  linearSampler: GPUSampler
+): GPUTexture {
+  let maxW = 1;
+  let maxH = 1;
+  for (const t of textures) {
+    if (t.width > maxW) maxW = t.width;
+    if (t.height > maxH) maxH = t.height;
+  }
+  const mipCount = Math.floor(Math.log2(Math.max(maxW, maxH))) + 1;
+  const layerCount = Math.max(2, textures.length);
+  const arrTex = device.createTexture({
+    label,
+    size: { width: maxW, height: maxH, depthOrArrayLayers: layerCount },
+    mipLevelCount: mipCount,
+    format: 'rgba8unorm',
+    usage:
+      GPUTextureUsage.TEXTURE_BINDING |
+      GPUTextureUsage.COPY_DST |
+      GPUTextureUsage.RENDER_ATTACHMENT,
+  });
+
+  const enc = device.createCommandEncoder({ label: `${label}-pack-enc` });
+  let blitBGL: GPUBindGroupLayout | null = null;
+  let blitPipe: GPURenderPipeline | null = null;
+  const ensureBlit = () => {
+    if (blitBGL && blitPipe) return;
+    blitBGL = device.createBindGroupLayout({
+      label: `${label}-blit-bgl`,
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float' } },
+        { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+      ],
+    });
+    const mod = device.createShaderModule({
+      label: `${label}-blit-mod`,
+      code: `
+@group(0) @binding(0) var srcTex: texture_2d<f32>;
+@group(0) @binding(1) var linSamp: sampler;
+struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+@vertex fn vs_b(@builtin(vertex_index) vi: u32) -> VsOut {
+  let x = f32((vi << 1u) & 2u);
+  let y = f32(vi & 2u);
+  return VsOut(vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0), vec2<f32>(x, y));
+}
+@fragment fn fs_b(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(srcTex, linSamp, in.uv, 0.0);
+}
+`,
+    });
+    blitPipe = device.createRenderPipeline({
+      label: `${label}-blit-pipe`,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [blitBGL] }),
+      vertex: { module: mod, entryPoint: 'vs_b' },
+      fragment: { module: mod, entryPoint: 'fs_b', targets: [{ format: 'rgba8unorm' }] },
+    });
+  };
+
+  for (let layer = 0; layer < textures.length; layer++) {
+    const src = textures[layer];
+    if (src.width === maxW && src.height === maxH && src.mipLevelCount === mipCount) {
+      for (let m = 0; m < mipCount; m++) {
+        const mw = Math.max(1, maxW >>> m);
+        const mh = Math.max(1, maxH >>> m);
+        enc.copyTextureToTexture(
+          { texture: src, mipLevel: m },
+          { texture: arrTex, mipLevel: m, origin: { x: 0, y: 0, z: layer } },
+          [mw, mh, 1]
+        );
+      }
+    } else {
+      ensureBlit();
+      // Blit mip 0 into layer, then generate complete mip chain directly on that array layer
+      const bg0 = device.createBindGroup({
+        layout: blitBGL!,
+        entries: [
+          { binding: 0, resource: src.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
+          { binding: 1, resource: linearSampler },
+        ],
+      });
+      const p0 = enc.beginRenderPass({
+        colorAttachments: [
+          {
+            view: arrTex.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: 0, mipLevelCount: 1 }),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: { r: 0, g: 0, b: 0, a: 1 },
+          },
+        ],
+      });
+      p0.setPipeline(blitPipe!);
+      p0.setBindGroup(0, bg0);
+      p0.draw(3);
+      p0.end();
+      for (let m = 1; m < mipCount; m++) {
+        const bgM = device.createBindGroup({
+          layout: blitBGL!,
+          entries: [
+            {
+              binding: 0,
+              resource: arrTex.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: m - 1, mipLevelCount: 1 }),
+            },
+            { binding: 1, resource: linearSampler },
+          ],
+        });
+        const pM = enc.beginRenderPass({
+          colorAttachments: [
+            {
+              view: arrTex.createView({ dimension: '2d', baseArrayLayer: layer, arrayLayerCount: 1, baseMipLevel: m, mipLevelCount: 1 }),
+              loadOp: 'clear',
+              storeOp: 'store',
+              clearValue: { r: 0, g: 0, b: 0, a: 1 },
+            },
+          ],
+        });
+        pM.setPipeline(blitPipe!);
+        pM.setBindGroup(0, bgM);
+        pM.draw(3);
+        pM.end();
+      }
+    }
+  }
+  device.queue.submit([enc.finish()]);
+  return arrTex;
 }
 
 // 12 edges of an NDC frustum box ([x, y, z] corners in WebGPU NDC z in [0, 1])
@@ -444,8 +579,10 @@ export class VirtualMeshSceneRenderer {
   private noiseLutView!: GPUTextureView;
 
   // Shared Uniform & Frustum Wireframe Buffers
-  private lightUniformBuf!: GPUBuffer;
-  private lightUniformF32 = new Float32Array(LIGHT_UNIFORM_BYTES / 4);
+  private frameLightVolBuf!: GPUBuffer;
+  private frameLightVolArr = new ArrayBuffer(FRAME_LIGHT_VOL_BYTES);
+  private lightUniformF32 = new Float32Array(this.frameLightVolArr, 0, LIGHT_UNIFORM_BYTES / 4);
+  private volParamF32 = new Float32Array(this.frameLightVolArr, LIGHT_UNIFORM_STRIDE, VOL_PARAM_BYTES / 4);
   private gtaoAllUBuf!: GPUBuffer;
   private gtaoAllF32 = new Float32Array((GTAO_PARAM_STRIDE * 3) / 4);
   private gtaoDirtyValid = false;
@@ -457,8 +594,19 @@ export class VirtualMeshSceneRenderer {
   private gtaoLastH = 0;
   private gtaoLastHalfW = 0;
   private gtaoLastHalfH = 0;
-  private volParamBuf!: GPUBuffer;
-  private volParamF32 = new Float32Array(VOL_PARAM_BYTES / 4);
+  private visClassifyParamsBuf!: GPUBuffer;
+  private visClassifyParamsU32 = new Uint32Array(4);
+  private uvGroupMaskLo = 0;
+  private uvGroupMaskHi = 0;
+  private hasAnyUvGroup = false;
+  private hasAnyTriGroup = false;
+  private lastVisClassifyUnified = -1;
+  private sceneMatMetaBuf: GPUBuffer | null = null;
+  private sceneDiffArrayTex: GPUTexture | null = null;
+  private sceneNorArrayTex: GPUTexture | null = null;
+  private sceneDiffArrayView: GPUTextureView | null = null;
+  private sceneNorArrayView: GPUTextureView | null = null;
+  private visResolveAllBG: GPUBindGroup | null = null;
   private triCullParamBuf!: GPUBuffer;
   private triCullParamF32 = new Float32Array(TRI_CULL_PARAM_BYTES / 4);
   private triCullParamU32 = new Uint32Array(this.triCullParamF32.buffer);
@@ -485,6 +633,7 @@ export class VirtualMeshSceneRenderer {
   private hizReduce4BGL!: GPUBindGroupLayout;
   private depthAssetBGL!: GPUBindGroupLayout;
   private assetRenderBGL!: GPUBindGroupLayout;
+  private visResolveAllBGL!: GPUBindGroupLayout;
   private emptyBGL!: GPUBindGroupLayout;
   private emptyBG!: GPUBindGroup;
   private lightBGL!: GPUBindGroupLayout;
@@ -529,6 +678,8 @@ export class VirtualMeshSceneRenderer {
   private visResolveUvPipeline!: GPURenderPipeline;
   private visResolveTriPipeline!: GPURenderPipeline;
   private visResolveDebugPipeline!: GPURenderPipeline;
+  private visResolveAllUvPipeline!: GPURenderPipeline;
+  private visResolveAllTriPipeline!: GPURenderPipeline;
   private mainFloorPipeline!: GPURenderPipeline;
   private skyPipeline!: GPURenderPipeline;
   private frustumPipeline!: GPURenderPipeline;
@@ -708,9 +859,9 @@ export class VirtualMeshSceneRenderer {
     // Uniforms & frustum wireframe vertices (24 vertices = 12 line segments * 3 floats)
     const mkU = (label: string, size: number) =>
       device.createBuffer({ label, size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    this.lightUniformBuf = mkU('vgm-scene-light-u', LIGHT_UNIFORM_BYTES);
+    this.frameLightVolBuf = mkU('vgm-scene-frame-light-vol-u', FRAME_LIGHT_VOL_BYTES);
     this.gtaoAllUBuf = mkU('vgm-scene-gtao-all-u', GTAO_PARAM_STRIDE * 3);
-    this.volParamBuf = mkU('vgm-scene-vol-u', VOL_PARAM_BYTES);
+    this.visClassifyParamsBuf = mkU('vgm-scene-vis-classify-u', 16);
     this.triCullParamBuf = mkU('vgm-scene-tri-cull-u', TRI_CULL_PARAM_BYTES);
 
     this.frustumVertBuf = device.createBuffer({
@@ -916,6 +1067,20 @@ export class VirtualMeshSceneRenderer {
       ],
     });
 
+    this.visResolveAllBGL = device.createBindGroupLayout({
+      label: 'vgm-scene-vis-resolve-all-bgl',
+      entries: [
+        { binding: 2, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 9, visibility: GPUShaderStage.FRAGMENT, sampler: { type: 'filtering' } },
+        { binding: 11, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
+        { binding: 13, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
+        { binding: 14, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+        { binding: 15, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'float', viewDimension: '2d-array' } },
+      ],
+    });
+
     this.emptyBGL = device.createBindGroupLayout({ label: 'vgm-scene-empty-bgl', entries: [] });
     this.emptyBG = device.createBindGroup({
       label: 'vgm-scene-empty-bg',
@@ -958,7 +1123,7 @@ export class VirtualMeshSceneRenderer {
     this.floorDepthBG = device.createBindGroup({
       label: 'vgm-scene-floor-depth-bg',
       layout: this.floorDepthBGL,
-      entries: [{ binding: 0, resource: { buffer: this.lightUniformBuf } }],
+      entries: [{ binding: 0, resource: { buffer: this.frameLightVolBuf, offset: 0, size: LIGHT_UNIFORM_BYTES } }],
     });
 
     this.visClassifyBGL = device.createBindGroupLayout({
@@ -968,6 +1133,7 @@ export class VirtualMeshSceneRenderer {
         { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
         { binding: 3, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'storage' } },
+        { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
       ],
     });
 
@@ -1256,6 +1422,34 @@ export class VirtualMeshSceneRenderer {
     this.visResolveTriPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-tri', false, false);
     this.visResolveDebugPipeline = makeVisResolvePipeline('vgm-scene-vis-tile-resolve-debug', false, true);
 
+    const visResolveAllLayout = device.createPipelineLayout({
+      bindGroupLayouts: [this.visResolveAllBGL, this.lightBGL],
+    });
+    const makeVisResolveAllPipeline = (label: string, hasUvs: boolean) =>
+      device.createRenderPipeline({
+        label,
+        layout: visResolveAllLayout,
+        vertex: {
+          module: sceneMod,
+          entryPoint: 'vs_vis_tile_all',
+          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
+        },
+        fragment: {
+          module: sceneMod,
+          entryPoint: 'fs_vis_tile_all',
+          constants: { SPEC_HAS_UVS: hasUvs ? 1 : 0 },
+          targets: [{ format: this.hdrFormat }],
+        },
+        primitive: { topology: 'triangle-list', cullMode: 'none' },
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'always',
+        },
+      });
+    this.visResolveAllUvPipeline = makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-uv', true);
+    this.visResolveAllTriPipeline = makeVisResolveAllPipeline('vgm-scene-vis-tile-resolve-all-tri', false);
+
     this.mainFloorPipeline = device.createRenderPipeline({
       label: 'vgm-scene-main-floor-hdr',
       layout: lightOnlyLayout,
@@ -1471,7 +1665,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           size: { width: w, height: h },
           mipLevelCount: mips,
           format: 'rgba8unorm',
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING,
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
         });
         for (let m = 0; m < mips; m++) {
           const mw = Math.max(1, w >> m);
@@ -1994,6 +2188,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           totalClusterWgX,
           diffTex,
           norTex,
+          diffView: diffTex.createView(),
+          norView: norTex.createView(),
           mainComputeBG: null as unknown as GPUBindGroup,
           shadowComputeBG: null as unknown as GPUBindGroup,
           lookaheadComputeBG: null as unknown as GPUBindGroup,
@@ -2001,11 +2197,14 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           mainRenderBG: null as unknown as GPUBindGroup,
           shadowRenderBG: null as unknown as GPUBindGroup,
         };
-        this.bindAssetGroup(g);
         return g;
     });
 
     if (this.destroyed) return;
+    this.buildUnifiedMaterialArrays(loadedGroups);
+    for (const g of loadedGroups) {
+      this.bindAssetGroup(g);
+    }
     this.device.queue.writeBuffer(this.sceneAllClusterMetaBuf!, 0, allClusterMetaU32);
     this.device.queue.writeBuffer(this.sceneAllInstancesBuf!, 0, allInstCpuF32);
     this.groups = loadedGroups;
@@ -2059,6 +2258,113 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.steadyStateBytesWindow = [];
   }
 
+  private buildUnifiedMaterialArrays(loadedGroups: SceneAssetGroup[]): void {
+    this.sceneDiffArrayTex?.destroy();
+    this.sceneDiffArrayTex = null;
+    this.sceneNorArrayTex?.destroy();
+    this.sceneNorArrayTex = null;
+    this.sceneDiffArrayView = null;
+    this.sceneNorArrayView = null;
+    this.sceneMatMetaBuf?.destroy();
+    this.sceneMatMetaBuf = null;
+    this.uvGroupMaskLo = 0;
+    this.uvGroupMaskHi = 0;
+    this.hasAnyUvGroup = false;
+    this.hasAnyTriGroup = false;
+    this.lastVisClassifyUnified = -1;
+
+    if (loadedGroups.length === 0 || loadedGroups.length > VIS_TILE_GROUP_SLOTS || !this.sharedArena) {
+      return;
+    }
+
+    const diffLayerMap = new Map<GPUTexture, number>();
+    const uniqueDiffs: GPUTexture[] = [];
+    const norLayerMap = new Map<GPUTexture, number>();
+    const uniqueNors: GPUTexture[] = [];
+    for (const g of loadedGroups) {
+      if (!diffLayerMap.has(g.diffTex)) {
+        diffLayerMap.set(g.diffTex, uniqueDiffs.length);
+        uniqueDiffs.push(g.diffTex);
+      }
+      if (!norLayerMap.has(g.norTex)) {
+        norLayerMap.set(g.norTex, uniqueNors.length);
+        uniqueNors.push(g.norTex);
+      }
+    }
+    const maxLayers = this.device.limits.maxTextureArrayLayers ?? 256;
+    if (uniqueDiffs.length > maxLayers || uniqueNors.length > maxLayers) {
+      return;
+    }
+
+    const diffArr = packTexturesInto2DArray(this.device, 'vgm-scene-diff-arr', uniqueDiffs, this.clampSampler);
+    const norArr = packTexturesInto2DArray(this.device, 'vgm-scene-nor-arr', uniqueNors, this.clampSampler);
+    this.sceneDiffArrayTex = diffArr;
+    this.sceneNorArrayTex = norArr;
+    this.sceneDiffArrayView = diffArr.createView({ dimension: '2d-array' });
+    this.sceneNorArrayView = norArr.createView({ dimension: '2d-array' });
+
+    // Pack L0-constant 48B/group SceneAllMatMeta uniform buffer (3,072B total across all 64 slots!)
+    const metaBufArr = new ArrayBuffer(VIS_TILE_GROUP_SLOTS * SCENE_MAT_META_STRIDE);
+    const metaF32 = new Float32Array(metaBufArr);
+    const metaU32 = new Uint32Array(metaBufArr);
+    let maskLo = 0;
+    let maskHi = 0;
+    for (const g of loadedGroups) {
+      const gi = g.groupIndex;
+      const diffLayer = diffLayerMap.get(g.diffTex)!;
+      const norLayer = norLayerMap.get(g.norTex)!;
+      const isPos15 = ((g.meta.header.flags >>> 8) & 0x1f) === 15 ? 2 : 0;
+      const flags = (g.spec.hasUvs ? 1 : 0) | isPos15 | ((diffLayer & 255) << 8) | ((norLayer & 255) << 16);
+      const o = gi * (SCENE_MAT_META_STRIDE / 4);
+      metaF32[o + 0] = g.meta.header.aabbMin[0];
+      metaF32[o + 1] = g.meta.header.aabbMin[1];
+      metaF32[o + 2] = g.meta.header.aabbMin[2];
+      metaU32[o + 3] = flags;
+      metaF32[o + 4] = g.meta.header.aabbExtent[0];
+      metaF32[o + 5] = g.meta.header.aabbExtent[1];
+      metaF32[o + 6] = g.meta.header.aabbExtent[2];
+      metaF32[o + 7] = g.spec.roughnessScale;
+      metaF32[o + 8] = g.spec.albedoTint[0];
+      metaF32[o + 9] = g.spec.albedoTint[1];
+      metaF32[o + 10] = g.spec.albedoTint[2];
+      metaF32[o + 11] = g.spec.triScale;
+
+      if (g.spec.hasUvs) {
+        this.hasAnyUvGroup = true;
+        if (gi < 32) maskLo = (maskLo | (1 << gi)) >>> 0;
+        else maskHi = (maskHi | (1 << (gi - 32))) >>> 0;
+      } else {
+        this.hasAnyTriGroup = true;
+      }
+      // Point per-group 2D views straight at their packed array layer so standalone 2D textures can be freed immediately (0 extra VRAM!)
+      g.diffView = diffArr.createView({ dimension: '2d', baseArrayLayer: diffLayer, arrayLayerCount: 1 });
+      g.norView = norArr.createView({ dimension: '2d', baseArrayLayer: norLayer, arrayLayerCount: 1 });
+    }
+    this.uvGroupMaskLo = maskLo;
+    this.uvGroupMaskHi = maskHi;
+    this.sceneMatMetaBuf = this.device.createBuffer({
+      label: 'vgm-scene-mat-meta-u',
+      size: VIS_TILE_GROUP_SLOTS * SCENE_MAT_META_STRIDE,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.sceneMatMetaBuf, 0, metaBufArr);
+
+    // Free superseded standalone 2D textures (leaving floorDiffTex / floorNorTex intact) -> zero net VRAM overhead!
+    const toFree = new Set<GPUTexture>();
+    for (const t of uniqueDiffs) {
+      if (t !== this.floorDiffTex && t !== this.floorNorTex) toFree.add(t);
+    }
+    for (const t of uniqueNors) {
+      if (t !== this.floorDiffTex && t !== this.floorNorTex) toFree.add(t);
+    }
+    for (const [k, tex] of Array.from(this.texCache.entries())) {
+      if (toFree.has(tex)) {
+        tex.destroy();
+        this.texCache.delete(k);
+      }
+    }
+  }
+
   private rebuildGlobalVisBindGroups(): void {
     if (
       this.groups.length === 0 ||
@@ -2084,6 +2390,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.shadowCullAllBGs = [];
       this.shadowDepthAllBG = null;
       this.visDrawBG = null;
+      this.visResolveAllBG = null;
       this.prepareTriCullBG = null;
       this.triCullBGs = null;
       return;
@@ -2211,6 +2518,24 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 12, resource: { buffer: this.sceneOutTrisBuf } },
       ],
     });
+    if (this.sceneMatMetaBuf && this.sceneDiffArrayView && this.sceneNorArrayView) {
+      this.visResolveAllBG = this.device.createBindGroup({
+        label: 'vgm-scene-vis-resolve-all-bg',
+        layout: this.visResolveAllBGL,
+        entries: [
+          { binding: 2, resource: { buffer: this.sceneVisibleBuf } },
+          { binding: 3, resource: { buffer: pagePoolBuffer } },
+          { binding: 4, resource: { buffer: this.sceneAllInstancesBuf } },
+          { binding: 9, resource: this.matSampler },
+          { binding: 11, resource: { buffer: this.sceneInstMvpBuf } },
+          { binding: 13, resource: { buffer: this.sceneMatMetaBuf } },
+          { binding: 14, resource: this.sceneDiffArrayView },
+          { binding: 15, resource: this.sceneNorArrayView },
+        ],
+      });
+    } else {
+      this.visResolveAllBG = null;
+    }
     this.prepareTriCullBG = this.device.createBindGroup({
       label: 'vgm-scene-prepare-tri-cull-bg',
       layout: this.prepareTriCullBGL,
@@ -2328,8 +2653,8 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       ],
     });
 
-    const diffView = g.diffTex.createView();
-    const norView = g.norTex.createView();
+    const diffView = g.diffView;
+    const norView = g.norView;
 
     g.mainRenderBG = this.device.createBindGroup({
       label: `vgm-scene-rbg-main-${g.spec.id}`,
@@ -2426,6 +2751,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         { binding: 1, resource: { buffer: tileIndirectBuf } },
         { binding: 2, resource: { buffer: tileListBuf } },
         { binding: 3, resource: { buffer: visTileOccBuf } },
+        { binding: 4, resource: { buffer: this.visClassifyParamsBuf } },
       ],
     });
 
@@ -2625,7 +2951,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       label: 'vgm-scene-vol-march-bg',
       layout: this.volMarchBGL,
       entries: [
-        { binding: 0, resource: { buffer: this.volParamBuf } },
+        { binding: 0, resource: { buffer: this.frameLightVolBuf, offset: LIGHT_UNIFORM_STRIDE, size: VOL_PARAM_BYTES } },
         { binding: 1, resource: depthView },
         { binding: 2, resource: this.shadowMapView },
         { binding: 3, resource: this.shadowCmpSampler },
@@ -2635,7 +2961,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       label: 'vgm-scene-light-bg',
       layout: this.lightBGL,
       entries: [
-        { binding: 0, resource: { buffer: this.lightUniformBuf } },
+        { binding: 0, resource: { buffer: this.frameLightVolBuf, offset: 0, size: LIGHT_UNIFORM_BYTES } },
         { binding: 1, resource: this.shadowMapView },
         { binding: 2, resource: this.shadowCmpSampler },
         { binding: 3, resource: aoViewA },
@@ -3486,14 +3812,16 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     f[70] = nearPlane;
 
     if (!isShadow) {
-      f.set(hizViewMat, 72);
-      f.set(hizProjMat, 88);
+      if (useHiZ || (flags & 32) !== 0) {
+        f.set(hizViewMat, 72);
+        f.set(hizProjMat, 88);
+        f.set(curViewMat, 240);
+        f.set(curProjMat, 256);
+      }
       u32[104] = targets.hizW0;
       u32[105] = targets.hizH0;
       u32[106] = Math.max(0, targets.hizMipCount - 1);
       u32[107] = useHiZ ? 1 : 0;
-      f.set(curViewMat, 240);
-      f.set(curProjMat, 256);
       g.mainUseCompact = useCompact === 1;
     } else {
       g.shadowUseCompact = useCompact === 1;
@@ -3749,7 +4077,33 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     lf[73] = this.dynamicParams2[0];
     lf[74] = this.dynamicParams2[1];
     lf[75] = this.dynamicParams2[2];
-    this.device.queue.writeBuffer(this.lightUniformBuf, 0, lf);
+
+    // Update Volumetric Light Scattering uniforms right into the coalesced frameLightVolBuf -> 1 writeBuffer IPC instead of 2!
+    const vf = this.volParamF32;
+    vf.set(camera.invViewProjMatrix, 0);
+    vf.set(activeShadowVP, 16);
+    vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
+    vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
+    const volCfg = this.scene.volumetric;
+    const volAtten = volCfg.computeAttenuation ? volCfg.computeAttenuation(camera.eyePos, camera.target) : 1.0;
+    vf[39] = volCfg.strength * volAtten;
+    vf[40] = width; vf[41] = height; vf[42] = volCfg.maxRayDist; vf[43] = settings.visMode;
+    vf[44] = volCfg.beamColor[0];
+    vf[45] = volCfg.beamColor[1];
+    vf[46] = volCfg.beamColor[2];
+    vf[47] = sp ? sp[0] : 0.0;
+    this.device.queue.writeBuffer(this.frameLightVolBuf, 0, this.frameLightVolArr, 0, LIGHT_UNIFORM_STRIDE + VOL_PARAM_BYTES);
+
+    // Dirty-checked unified 2-slot tile classification mode (0 writeBuffer calls on steady gameplay frames!)
+    const wantUnifiedVisResolve = settings.visMode === 0 && this.visResolveAllBG !== null ? 1 : 0;
+    if (wantUnifiedVisResolve !== this.lastVisClassifyUnified) {
+      this.lastVisClassifyUnified = wantUnifiedVisResolve;
+      this.visClassifyParamsU32[0] = this.uvGroupMaskLo;
+      this.visClassifyParamsU32[1] = this.uvGroupMaskHi;
+      this.visClassifyParamsU32[2] = wantUnifiedVisResolve;
+      this.visClassifyParamsU32[3] = 0;
+      this.device.queue.writeBuffer(this.visClassifyParamsBuf, 0, this.visClassifyParamsU32);
+    }
 
     // Dirty-checked coalesced single-IPC writeBuffer for all 3 GTAO passes (skips mat4Invert + writeBuffer when proj/res unchanged!)
     const pm = camera.projMatrix;
@@ -3787,22 +4141,6 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.gtaoLastHalfW = targets.halfW;
       this.gtaoLastHalfH = targets.halfH;
     }
-
-    // Update Volumetric Light Scattering uniform buffers
-    const vf = this.volParamF32;
-    vf.set(camera.invViewProjMatrix, 0);
-    vf.set(activeShadowVP, 16);
-    vf[32] = camera.eyePos[0]; vf[33] = camera.eyePos[1]; vf[34] = camera.eyePos[2]; vf[35] = timeSec;
-    vf[36] = sunDir[0]; vf[37] = sunDir[1]; vf[38] = sunDir[2];
-    const volCfg = this.scene.volumetric;
-    const volAtten = volCfg.computeAttenuation ? volCfg.computeAttenuation(camera.eyePos, camera.target) : 1.0;
-    vf[39] = volCfg.strength * volAtten;
-    vf[40] = width; vf[41] = height; vf[42] = volCfg.maxRayDist; vf[43] = settings.visMode;
-    vf[44] = volCfg.beamColor[0];
-    vf[45] = volCfg.beamColor[1];
-    vf[46] = volCfg.beamColor[2];
-    vf[47] = sp ? sp[0] : 0.0;
-    this.device.queue.writeBuffer(this.volParamBuf, 0, vf);
 
     // Idempotent Stationary Cull & Hi-Z Cache: when camera, residency, shadows & settings are completely static
     // for >= 2 settled frames and no feedback readback is due, sceneVisibleBuf + sceneOutTrisBuf + hizTex are
@@ -4575,10 +4913,21 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         : {}),
     });
 
-    // Deferred VisBuffer 8x8 tile resolve FIRST (compile-time specialized UV/Triplanar/Debug pipelines -> 25-37% faster!),
+    // Unified 2-draw texture_2d_array 8x8 VisBuffer resolve (1 UV draw + 1 Triplanar draw:
+    // eliminates 30+ per-asset setBindGroup/drawIndirect calls & 100% of cross-asset tile discard overdraw!),
     // then Floor with Hardware Early-Z (depthCompare='equal', 0 discard, 0 visTex fetch!), then Sky (Early-Z z=1.0).
     mainPass.setBindGroup(1, targets.lightBG);
-    if (settings.visMode === 0) {
+    if (wantUnifiedVisResolve === 1 && this.visResolveAllBG) {
+      mainPass.setBindGroup(0, this.visResolveAllBG);
+      if (this.hasAnyUvGroup) {
+        mainPass.setPipeline(this.visResolveAllUvPipeline);
+        mainPass.drawIndirect(targets.tileIndirectBuf, 0);
+      }
+      if (this.hasAnyTriGroup) {
+        mainPass.setPipeline(this.visResolveAllTriPipeline);
+        mainPass.drawIndirect(targets.tileIndirectBuf, 16);
+      }
+    } else if (settings.visMode === 0) {
       mainPass.setPipeline(this.visResolveUvPipeline);
       for (const g of this.groups) {
         if (!groupInFrustum[g.groupIndex] || !g.spec.hasUvs) continue;
@@ -5011,6 +5360,15 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.prepareTriCullBG = null;
     this.triCullBGs = null;
     this.visDrawBG = null;
+    this.visResolveAllBG = null;
+    this.sceneMatMetaBuf?.destroy();
+    this.sceneMatMetaBuf = null;
+    this.sceneDiffArrayTex?.destroy();
+    this.sceneDiffArrayTex = null;
+    this.sceneNorArrayTex?.destroy();
+    this.sceneNorArrayTex = null;
+    this.sceneDiffArrayView = null;
+    this.sceneNorArrayView = null;
     for (const g of this.groups) {
       g.streaming.destroy();
       g.shadowVisibleBuf.destroy();
@@ -5025,9 +5383,9 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
     this.texCache.clear();
     this.shadowMapTex.destroy();
     this.noiseLutTex.destroy();
-    this.lightUniformBuf.destroy();
+    this.frameLightVolBuf.destroy();
     this.gtaoAllUBuf.destroy();
-    this.volParamBuf.destroy();
+    this.visClassifyParamsBuf.destroy();
     this.triCullParamBuf.destroy();
     this.frustumVertBuf.destroy();
     this.loaded = false;
