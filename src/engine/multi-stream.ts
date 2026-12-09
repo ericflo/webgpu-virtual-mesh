@@ -21,6 +21,21 @@ interface ActiveGlobalBatch {
   networkActive: boolean;
 }
 
+interface GlobalPlanEntry {
+  member: CoordinatedMember;
+  plan: PlannedVgsRange;
+}
+
+function compareGlobalPlans(a: GlobalPlanEntry, b: GlobalPlanEntry): number {
+  const la = a.plan.wireSpanBytes === 0 ? 0 : 1;
+  const lb = b.plan.wireSpanBytes === 0 ? 0 : 1;
+  if (la !== lb) return la - lb;
+  const ca = a.plan.hasCoarse ? 0 : 1;
+  const cb = b.plan.hasCoarse ? 0 : 1;
+  if (ca !== cb) return ca - cb;
+  return a.plan.bestCandRank - b.plan.bestCandRank;
+}
+
 /**
  * Global Cross-Asset Static HTTP/2 Range Streaming Coordinator:
  * Merges all missing demanded pages across all assets in a multi-asset virtualized scene into ONE
@@ -41,8 +56,12 @@ export class MultiAssetStreamCoordinator {
   // Zero-GC reusable unboxed Float64Array sort buffers (53-bit exact int keys -> 0 objects, 0 BigInt allocs!)
   private tier0Keys = new Float64Array(4096);
   private tier1Keys = new Float64Array(16384);
+  private perMemberPids: number[][] = [];
+  private perMemberRanks: number[][] = [];
+  private allPlans: GlobalPlanEntry[] = [];
 
-  private lastNetSimKey = '0:0';
+  private lastSimDelayMs = 0;
+  private lastSimKbps = 0;
   netSim: NetworkSimulationConfig = { delayMs: 0, kbps: 0 };
 
   register(assetId: string, streaming: StreamingManager): void {
@@ -58,6 +77,9 @@ export class MultiAssetStreamCoordinator {
     this.abortAll();
     this.members.clear();
     this.memberList.length = 0;
+    this.perMemberPids.length = 0;
+    this.perMemberRanks.length = 0;
+    this.allPlans.length = 0;
   }
 
   private releaseNetworkSlot(batch: ActiveGlobalBatch): void {
@@ -117,9 +139,9 @@ export class MultiAssetStreamCoordinator {
 
   private pump(): void {
     if (this.destroyed) return;
-    const simKey = `${this.netSim.delayMs}:${this.netSim.kbps}`;
-    if (simKey !== this.lastNetSimKey) {
-      this.lastNetSimKey = simKey;
+    if (this.netSim.delayMs !== this.lastSimDelayMs || this.netSim.kbps !== this.lastSimKbps) {
+      this.lastSimDelayMs = this.netSim.delayMs;
+      this.lastSimKbps = this.netSim.kbps;
       this.estVgsRttMs = this.netSim.delayMs > 0 ? this.netSim.delayMs : isRemoteHttpOrigin() ? 100 : 2;
     }
     const mList = this.memberList;
@@ -159,8 +181,16 @@ export class MultiAssetStreamCoordinator {
     if (t0Count > 1) t0Keys.subarray(0, t0Count).sort();
     if (t1Count > 1) t1Keys.subarray(0, t1Count).sort();
 
-    const perMemberPids: number[][] = Array.from({ length: mCount }, () => []);
-    const perMemberRanks: number[][] = Array.from({ length: mCount }, () => []);
+    const perMemberPids = this.perMemberPids;
+    const perMemberRanks = this.perMemberRanks;
+    while (perMemberPids.length < mCount) {
+      perMemberPids.push([]);
+      perMemberRanks.push([]);
+    }
+    for (let mi = 0; mi < mCount; mi++) {
+      perMemberPids[mi].length = 0;
+      perMemberRanks[mi].length = 0;
+    }
     const cap = Math.min(totalCands, 1024);
 
     for (let idx = 0; idx < cap; idx++) {
@@ -198,7 +228,8 @@ export class MultiAssetStreamCoordinator {
         ? 320 * 1024
         : 192 * 1024;
 
-    const allPlans: Array<{ member: CoordinatedMember; plan: PlannedVgsRange }> = [];
+    const allPlans = this.allPlans;
+    allPlans.length = 0;
     for (let mi = 0; mi < mCount; mi++) {
       const pids = perMemberPids[mi];
       if (pids.length === 0) continue;
@@ -222,15 +253,9 @@ export class MultiAssetStreamCoordinator {
     }
 
     // Prioritize instant 0 ms local/inline/gap-cache decodes first, then coarse-LOD spans, then global pixel-error priority!
-    allPlans.sort((a, b) => {
-      const la = a.plan.wireSpanBytes === 0 ? 0 : 1;
-      const lb = b.plan.wireSpanBytes === 0 ? 0 : 1;
-      if (la !== lb) return la - lb;
-      const ca = a.plan.hasCoarse ? 0 : 1;
-      const cb = b.plan.hasCoarse ? 0 : 1;
-      if (ca !== cb) return ca - cb;
-      return a.plan.bestCandRank - b.plan.bestCandRank;
-    });
+    if (allPlans.length > 1) {
+      allPlans.sort(compareGlobalPlans);
+    }
 
     for (let i = 0; i < allPlans.length; i++) {
       const { member, plan } = allPlans[i];
@@ -240,6 +265,7 @@ export class MultiAssetStreamCoordinator {
       member.streaming.markExternalInFlight(plan.pageIds);
       void this.dispatchStaticVgsPlan(member, plan);
     }
+    allPlans.length = 0;
   }
 
   private async dispatchStaticVgsPlan(
@@ -306,5 +332,9 @@ export class MultiAssetStreamCoordinator {
     this.destroyed = true;
     this.abortAll();
     this.members.clear();
+    this.memberList.length = 0;
+    this.perMemberPids.length = 0;
+    this.perMemberRanks.length = 0;
+    this.allPlans.length = 0;
   }
 }

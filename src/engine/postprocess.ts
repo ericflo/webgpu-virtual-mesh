@@ -2,6 +2,7 @@ import postprocessWgsl from './shaders/postprocess.wgsl?raw';
 
 const POST_PARAM_BYTES = 48; // 12 floats exact
 const POST_PARAM_STRIDE = 256; // 256-byte aligned slice stride in coalesced uniform buffer!
+const CLEAR_BLACK: GPUColorDict = { r: 0, g: 0, b: 0, a: 1 };
 
 interface PostTargets {
   width: number;
@@ -47,9 +48,59 @@ export class HdrPostProcessor {
   private readonly blurPipe: GPURenderPipeline;
   private readonly compositePipe: GPURenderPipeline;
 
-  // Coalesced single-IPC uniform buffer covering all 4 post-process passes (1 writeBuffer/frame vs 4!)
+  // Coalesced single-IPC uniform buffer covering all 4 post-process passes (dirty-checked: 0 IPC on static frames!)
   private readonly allU: GPUBuffer;
   private readonly allF32 = new Float32Array((POST_PARAM_STRIDE * 4) / 4);
+  private uniformsValid = false;
+  private lastW = 0;
+  private lastH = 0;
+  private lastVisFlag = -1;
+  private lastExposure = Number.NaN;
+  private lastBloomIntensity = Number.NaN;
+  private lastVolStrength = Number.NaN;
+
+  // Reusable zero-GC render-pass descriptors & attachments
+  private readonly extColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: CLEAR_BLACK,
+  };
+  private readonly bhColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: CLEAR_BLACK,
+  };
+  private readonly bvColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: CLEAR_BLACK,
+  };
+  private readonly compColorAtt: GPURenderPassColorAttachment = {
+    view: null as unknown as GPUTextureView,
+    loadOp: 'clear',
+    storeOp: 'store',
+    clearValue: CLEAR_BLACK,
+  };
+  private readonly extTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 0,
+  };
+  private readonly compEndTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    endOfPassWriteIndex: 0,
+  };
+  private readonly compBothTs: GPURenderPassTimestampWrites = {
+    querySet: null as unknown as GPUQuerySet,
+    beginningOfPassWriteIndex: 0,
+    endOfPassWriteIndex: 0,
+  };
+  private readonly extPassDesc: GPURenderPassDescriptor;
+  private readonly bhPassDesc: GPURenderPassDescriptor;
+  private readonly bvPassDesc: GPURenderPassDescriptor;
+  private readonly compPassDesc: GPURenderPassDescriptor;
 
   private targets: PostTargets | null = null;
 
@@ -122,6 +173,23 @@ export class HdrPostProcessor {
       size: POST_PARAM_STRIDE * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+
+    this.extPassDesc = {
+      label: 'vgm-bloom-extract-pass',
+      colorAttachments: [this.extColorAtt],
+    };
+    this.bhPassDesc = {
+      label: 'vgm-bloom-blurh-pass',
+      colorAttachments: [this.bhColorAtt],
+    };
+    this.bvPassDesc = {
+      label: 'vgm-bloom-blurv-pass',
+      colorAttachments: [this.bvColorAtt],
+    };
+    this.compPassDesc = {
+      label: 'vgm-tonemap-composite-pass',
+      colorAttachments: [this.compColorAtt],
+    };
   }
 
   private buildVolBindGroups(t: PostTargets, volView: GPUTextureView): void {
@@ -206,7 +274,42 @@ export class HdrPostProcessor {
       compositeBG: mkBG('vgm-post-comp-bg', 3, hdrView, bloomQtrBView, activeVol),
     };
 
+    this.extColorAtt.view = bloomQtrBView;
+    this.bhColorAtt.view = bloomQtrAView;
+    this.bvColorAtt.view = bloomQtrBView;
+    this.uniformsValid = false;
+
     return hdrView;
+  }
+
+  private writeUniformSlot(
+    slot: number,
+    ix: number,
+    iy: number,
+    thresh: number,
+    inten: number,
+    exp: number,
+    vis: number,
+    dx: number,
+    dy: number,
+    invHalfW: number,
+    invHalfH: number,
+    vStr: number
+  ): void {
+    const f = this.allF32;
+    const o = slot * (POST_PARAM_STRIDE >>> 2);
+    f[o + 0] = ix;
+    f[o + 1] = iy;
+    f[o + 2] = thresh;
+    f[o + 3] = inten;
+    f[o + 4] = exp;
+    f[o + 5] = vis;
+    f[o + 6] = dx;
+    f[o + 7] = dy;
+    f[o + 8] = invHalfW;
+    f[o + 9] = invHalfH;
+    f[o + 10] = vStr;
+    f[o + 11] = 0;
   }
 
   encodePostProcess(
@@ -223,74 +326,62 @@ export class HdrPostProcessor {
     const t = this.targets;
     if (!t) return;
     const recordTs = querySet !== null && tsBeginIdx >= 0 && tsEndIdx >= 0;
-    const invHalfW = 1 / t.halfW;
-    const invHalfH = 1 / t.halfH;
-    const effVol = visMode === 0 ? volStrength : 0.0;
+    const visFlag = visMode > 0 ? 1 : 0;
+    const effVol = visFlag === 0 ? volStrength : 0.0;
 
-    const f = this.allF32;
-    const stride = POST_PARAM_STRIDE >>> 2;
-    const fill = (
-      slot: number,
-      ix: number,
-      iy: number,
-      thresh: number,
-      inten: number,
-      exp: number,
-      vis: number,
-      dx: number,
-      dy: number,
-      vStr: number
-    ) => {
-      const o = slot * stride;
-      f[o + 0] = ix;
-      f[o + 1] = iy;
-      f[o + 2] = thresh;
-      f[o + 3] = inten;
-      f[o + 4] = exp;
-      f[o + 5] = vis;
-      f[o + 6] = dx;
-      f[o + 7] = dy;
-      f[o + 8] = invHalfW;
-      f[o + 9] = invHalfH;
-      f[o + 10] = vStr;
-      f[o + 11] = 0;
-    };
+    if (
+      !this.uniformsValid ||
+      this.lastW !== t.width ||
+      this.lastH !== t.height ||
+      this.lastVisFlag !== visFlag ||
+      this.lastExposure !== exposure ||
+      this.lastBloomIntensity !== bloomIntensity ||
+      this.lastVolStrength !== effVol
+    ) {
+      const invW = 1 / t.width;
+      const invH = 1 / t.height;
+      const invHalfW = 1 / t.halfW;
+      const invHalfH = 1 / t.halfH;
+      const invQtrW = 1 / t.qtrW;
+      const invQtrH = 1 / t.qtrH;
+      this.writeUniformSlot(0, invW, invH, 1.05, bloomIntensity, exposure, 0, 0, 0, invHalfW, invHalfH, effVol);
+      this.writeUniformSlot(1, invHalfW, invHalfH, 1.05, bloomIntensity, exposure, 0, 1.0, 0.0, invHalfW, invHalfH, 0);
+      this.writeUniformSlot(2, invQtrW, invQtrH, 1.05, bloomIntensity, exposure, 0, 0.0, 1.0, invHalfW, invHalfH, 0);
+      this.writeUniformSlot(3, invW, invH, 1.05, bloomIntensity, exposure, visFlag, 0, 0, invHalfW, invHalfH, effVol);
+      this.device.queue.writeBuffer(this.allU, 0, this.allF32);
+      this.uniformsValid = true;
+      this.lastW = t.width;
+      this.lastH = t.height;
+      this.lastVisFlag = visFlag;
+      this.lastExposure = exposure;
+      this.lastBloomIntensity = bloomIntensity;
+      this.lastVolStrength = effVol;
+    }
 
-    fill(0, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, 0, 0, 0, effVol);
-    fill(1, invHalfW, invHalfH, 1.05, bloomIntensity, exposure, 0, 1.0, 0.0, 0);
-    fill(2, 1 / t.qtrW, 1 / t.qtrH, 1.05, bloomIntensity, exposure, 0, 0.0, 1.0, 0);
-    fill(3, 1 / t.width, 1 / t.height, 1.05, bloomIntensity, exposure, visMode > 0 ? 1.0 : 0.0, 0, 0, effVol);
-    this.device.queue.writeBuffer(this.allU, 0, f);
-
-    if (visMode === 0) {
+    if (visFlag === 0) {
       // Pass 1: HDR bright-pass extract -> quarter-res B directly (4x fewer pixels & zero half-res RT!)
-      const p1 = encoder.beginRenderPass({
-        label: 'vgm-bloom-extract-pass',
-        colorAttachments: [{ view: t.bloomQtrBView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
-        ...(recordTs
-          ? { timestampWrites: { querySet: querySet!, beginningOfPassWriteIndex: tsBeginIdx } }
-          : {}),
-      });
+      if (recordTs) {
+        this.extTs.querySet = querySet!;
+        this.extTs.beginningOfPassWriteIndex = tsBeginIdx;
+        this.extPassDesc.timestampWrites = this.extTs;
+      } else {
+        this.extPassDesc.timestampWrites = undefined;
+      }
+      const p1 = encoder.beginRenderPass(this.extPassDesc);
       p1.setPipeline(this.extractPipe);
       p1.setBindGroup(0, t.extractBG);
       p1.draw(3);
       p1.end();
 
       // Pass 2: Horizontal wide Gaussian blur (quarter-res B -> quarter-res A)
-      const p2 = encoder.beginRenderPass({
-        label: 'vgm-bloom-blurh-pass',
-        colorAttachments: [{ view: t.bloomQtrAView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
-      });
+      const p2 = encoder.beginRenderPass(this.bhPassDesc);
       p2.setPipeline(this.blurPipe);
       p2.setBindGroup(0, t.blurHBG);
       p2.draw(3);
       p2.end();
 
       // Pass 3: Vertical wide Gaussian blur (quarter-res A -> quarter-res B)
-      const p3 = encoder.beginRenderPass({
-        label: 'vgm-bloom-blurv-pass',
-        colorAttachments: [{ view: t.bloomQtrBView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
-      });
+      const p3 = encoder.beginRenderPass(this.bvPassDesc);
       p3.setPipeline(this.blurPipe);
       p3.setBindGroup(0, t.blurVBG);
       p3.draw(3);
@@ -298,22 +389,22 @@ export class HdrPostProcessor {
     }
 
     // Pass 4: Folded Volumetric Upsample + Bloom Composite + Filmic ACES Tone Map -> Canvas!
-    const p4 = encoder.beginRenderPass({
-      label: 'vgm-tonemap-composite-pass',
-      colorAttachments: [{ view: outputCanvasView, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }],
-      ...(recordTs
-        ? {
-            timestampWrites:
-              visMode === 0
-                ? { querySet: querySet!, endOfPassWriteIndex: tsEndIdx }
-                : {
-                    querySet: querySet!,
-                    beginningOfPassWriteIndex: tsBeginIdx,
-                    endOfPassWriteIndex: tsEndIdx,
-                  },
-          }
-        : {}),
-    });
+    this.compColorAtt.view = outputCanvasView;
+    if (recordTs) {
+      if (visFlag === 0) {
+        this.compEndTs.querySet = querySet!;
+        this.compEndTs.endOfPassWriteIndex = tsEndIdx;
+        this.compPassDesc.timestampWrites = this.compEndTs;
+      } else {
+        this.compBothTs.querySet = querySet!;
+        this.compBothTs.beginningOfPassWriteIndex = tsBeginIdx;
+        this.compBothTs.endOfPassWriteIndex = tsEndIdx;
+        this.compPassDesc.timestampWrites = this.compBothTs;
+      }
+    } else {
+      this.compPassDesc.timestampWrites = undefined;
+    }
+    const p4 = encoder.beginRenderPass(this.compPassDesc);
     p4.setPipeline(this.compositePipe);
     p4.setBindGroup(0, t.compositeBG);
     p4.draw(3);
@@ -326,6 +417,7 @@ export class HdrPostProcessor {
     this.targets.bloomQtrATex.destroy();
     this.targets.bloomQtrBTex.destroy();
     this.targets = null;
+    this.uniformsValid = false;
   }
 
   destroy(): void {

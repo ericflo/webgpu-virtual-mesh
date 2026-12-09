@@ -59,6 +59,8 @@ export class DecodeWorkerPool {
   private nextJobId = 1;
   private initialized = false;
   private vgsRegistered = new Set<string>();
+  private resolvedUrlBase = '';
+  private resolvedUrlCache = new Map<string, string>();
   readonly available: boolean;
 
   constructor(private readonly maxWorkers = 12) {
@@ -148,7 +150,18 @@ export class DecodeWorkerPool {
 
   private resolveUrl(url: string): string {
     if (typeof globalThis.location !== 'undefined' && globalThis.location.href) {
-      return new URL(url, globalThis.location.href).href;
+      const base = globalThis.location.href;
+      if (base !== this.resolvedUrlBase) {
+        this.resolvedUrlBase = base;
+        this.resolvedUrlCache.clear();
+      }
+      const cached = this.resolvedUrlCache.get(url);
+      if (cached !== undefined) return cached;
+      const resolved = new URL(url, base).href;
+      if (this.resolvedUrlCache.size < 256) {
+        this.resolvedUrlCache.set(url, resolved);
+      }
+      return resolved;
     }
     return url;
   }
