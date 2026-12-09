@@ -157,11 +157,27 @@ async function run() {
           const steady = await window.__vgmBench.measureSteadyState(40);
           const virtCap = await window.__vgmBench.captureFrame(w, h, false);
           const refCap = await window.__vgmBench.captureFrame(w, h, true);
+          const afterRef = await window.__vgmBench.captureFrame(w, h, false);
+          if (afterRef.rgbaBase64 !== virtCap.rgbaBase64) {
+            throw new Error('Rendering the reference changed the settled virtual image.');
+          }
+
+          // Measure completed live frames as well as the single offscreen GPU sample.
+          // A queue fence per batch includes submission and execution without a per-frame readback stall.
+          const batchFrameMs = [];
+          const framesPerBatch = 24;
+          for (let batch = 0; batch < 7; batch++) {
+            const start = performance.now();
+            for (let i = 0; i < framesPerBatch; i++) window.__vgmBench.stepFrame();
+            await window.__vgmBench.renderer.device.queue.onSubmittedWorkDone();
+            if (batch > 0) batchFrameMs.push((performance.now() - start) / framesPerBatch);
+          }
           return {
             conv,
             steady,
             virtCap,
             refCap,
+            batchFrameMs,
             validationErrors: window.__vgmBench.getValidationErrors(),
           };
         },
@@ -223,6 +239,7 @@ async function run() {
         ),
         refGpuTotalMs: Number((vpRes.refCap.cullMs + vpRes.refCap.renderMs).toFixed(3)),
         frameP50Ms: Number(percentile(vpRes.steady.frameTimes, 50).toFixed(2)),
+        steadyBatchFrameMs: Number(percentile(vpRes.batchFrameMs, 50).toFixed(3)),
         frameP95Ms: Number(percentile(vpRes.steady.frameTimes, 95).toFixed(2)),
         frameP99Ms: Number(percentile(vpRes.steady.frameTimes, 99).toFixed(2)),
         cpuP50Ms: Number(percentile(vpRes.steady.cpuTimes, 50).toFixed(3)),
@@ -355,6 +372,7 @@ async function run() {
       avgResidentMB: Number(mean(results.map((r) => r.residentMB)).toFixed(2)),
       avgWireStreamedMB: Number(mean(results.map((r) => r.wireStreamedMB)).toFixed(2)),
       avgGpuTotalMs: Number(mean(results.map((r) => r.gpuTotalMs)).toFixed(3)),
+      avgSteadyBatchFrameMs: Number(mean(results.map((r) => r.steadyBatchFrameMs)).toFixed(3)),
       avgRefGpuTotalMs: Number(mean(results.map((r) => r.refGpuTotalMs)).toFixed(3)),
       gpuSpeedupVsRef: Number(
         (mean(results.map((r) => r.refGpuTotalMs)) / Math.max(0.001, mean(results.map((r) => r.gpuTotalMs)))).toFixed(2)
