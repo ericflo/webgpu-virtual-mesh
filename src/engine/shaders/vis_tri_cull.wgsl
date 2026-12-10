@@ -6,6 +6,8 @@
 //   3. Compacts surviving triangles into a single flat visibility-ID list (1 global atomicAdd per cluster)
 //      so the hardware VisBuffer renders the entire multi-asset scene in ONE single drawIndirect call!
 
+override SPEC_ENABLE_TRI_HIZ: bool = true;
+
 struct TriCullParams {
   viewportW: f32,
   viewportH: f32,
@@ -19,7 +21,7 @@ struct TriCullParams {
 
 struct VisibleInstCluster {
   clusterId: u32,
-  globalInstAndVert: u32, // (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
+  globalInstAndVert: u32, // (groupIdPlus1_hi & 1u) << 28 | (bu & 31u) << 23 | (vertCount & 511u) << 14 | (globalInstIdx & 0x3FFFu)
   instAndTri: u32,        // (bv & 31u) << 25 | (groupIdPlus1 & 31u) << 20 | (triCnt & 0xFFu) << 12 | (instIdx & 0xFFFu)
   dataBaseWord: u32,
   h0: u32,
@@ -66,8 +68,7 @@ struct DispatchIndirectArgs {
 // Compact 4 KB LDS vertex cache (up to 256 unique vertices/cluster -> full occupancy on all GPUs!)
 // When clip.w > 1e-4, stores vec4(ndc.xyz, clip.w); otherwise stores raw clip with w <= 1e-4.
 var<workgroup> smPos: array<vec4<f32>, 256>;
-var<workgroup> smStartCl: u32;
-var<workgroup> smEndCl: u32;
+var<workgroup> smBounds: vec2<u32>;
 var<workgroup> smMask: array<atomic<u32>, 4>;
 var<workgroup> smGlobalBase: u32;
 
@@ -126,34 +127,39 @@ fn tri_cull_scene(
   @builtin(local_invocation_id) lid: vec3<u32>
 ) {
   if (lid.x == 0u) {
-    smStartCl = tGlobalCtrl.visStartIdx;
-    smEndCl = tGlobalCtrl.clampedVisClusters;
+    smBounds = vec2<u32>(tGlobalCtrl.visStartIdx, tGlobalCtrl.clampedVisClusters);
   }
-  let startCl = workgroupUniformLoad(&smStartCl);
-  let endCl = workgroupUniformLoad(&smEndCl);
+  let bounds = workgroupUniformLoad(&smBounds);
+  let startCl = bounds.x;
+  let endCl = bounds.y;
   let countCl = select(0u, endCl - startCl, endCl > startCl);
 
-  let doTriHiz = (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
-  let vpW = tc.viewportW;
-  let vpH = tc.viewportH;
+  let doTriHiz = SPEC_ENABLE_TRI_HIZ && (startCl == 0u) && tc.enableTriHiZ != 0u && tc.hizW0 > 0u && tc.hizH0 > 0u;
+  let halfVpW = tc.viewportW * 0.5;
+  let halfVpH = tc.viewportH * 0.5;
+  let biasX0 = halfVpW - 0.504;
+  let biasX1 = halfVpW - 0.496;
+  let biasY0 = halfVpH - 0.504;
+  let biasY1 = halfVpH - 0.496;
   let hizWF = f32(tc.hizW0);
   let hizHF = f32(tc.hizH0);
   let maxMipF = f32(tc.hizMaxMip);
 
   for (var visIdx = startCl + wid.x; visIdx < endCl; visIdx = visIdx + 65535u) {
-    // Direct workgroup-uniform scalar load into SGPRs -> saves 1 workgroupBarrier() + 24 VGPRs!
-    let vis = tVisible[visIdx];
+    // Field-selective scalar loads skip unused clusterId & uvMin (25% less tVisible traffic!)
+    let globalInstAndVert = tVisible[visIdx].globalInstAndVert;
+    let instAndTri = tVisible[visIdx].instAndTri;
+    let dataBaseWord = tVisible[visIdx].dataBaseWord;
+    let h0 = tVisible[visIdx].h0;
+    let h1 = tVisible[visIdx].h1;
+    let h2p = tVisible[visIdx].h2Packed;
     if (lid.x < 4u) {
       atomicStore(&smMask[lid.x], 0u);
     }
-    let globalInstIdx = vis.globalInstAndVert & 0x3FFFu;
-    let vertCount = min(256u, (vis.globalInstAndVert >> 14u) & 511u);
-    let triCount = (vis.instAndTri >> 12u) & 0xFFu;
-    let groupIdPlus1 = (vis.instAndTri >> 20u) & 31u;
-    let dataBaseWord = vis.dataBaseWord;
-    let h0 = vis.h0;
-    let h1 = vis.h1;
-    let h2p = vis.h2Packed;
+    let globalInstIdx = globalInstAndVert & 0x3FFFu;
+    let vertCount = min(256u, (globalInstAndVert >> 14u) & 511u);
+    let triCount = (instAndTri >> 12u) & 0xFFu;
+    let groupIdPlus1 = ((instAndTri >> 20u) & 31u) | (((globalInstAndVert >> 28u) & 1u) << 5u);
 
     let minX = h0 & 0xFFFFu;
     let minY = h0 >> 16u;
@@ -167,6 +173,11 @@ fn tri_cull_scene(
     let triBitOff = h2p >> 16u;
 
     let mvp = tInstMvpNorm[globalInstIdx];
+    let mvp0 = mvp[0];
+    let mvp1 = mvp[1];
+    let mvp2 = mvp[2];
+    // Fold cluster quantized min-origin into clip-space base ONCE (eliminates 3 int adds/vertex!)
+    let mvpOrigin = mvp[3] + mvp0 * f32(minX) + mvp1 * f32(minY) + mvp2 * f32(minZ);
     let bxy = bx + by;
     let posBits = bxy + bz;
     let xMask = (1u << bx) - 1u;
@@ -181,18 +192,18 @@ fn tri_cull_scene(
       let pw1 = tPagePool[pWIdx + 1u];
       let pRShift = (32u - pBitOff) & 31u;
       let pLo = (pw0 >> pBitOff) | select(0u, pw1 << pRShift, pBitOff != 0u);
-      let gx = minX + (pLo & xMask);
-      let gy = minY + ((pLo >> bx) & yMask);
-      var gzRaw = pLo >> bxy;
+      let dx = pLo & xMask;
+      let dy = (pLo >> bx) & yMask;
+      var dzRaw = pLo >> bxy;
       if (posBits > 32u) {
         var pHi = pw1 >> pBitOff;
         if (pBitOff + posBits > 64u) {
           pHi = pHi | (tPagePool[pWIdx + 2u] << pRShift);
         }
-        gzRaw = gzRaw | (pHi << (32u - bxy));
+        dzRaw = dzRaw | (pHi << (32u - bxy));
       }
-      let gz = minZ + (gzRaw & zMask);
-      let cp = mvp * vec4<f32>(f32(gx), f32(gy), f32(gz), 1.0);
+      let dz = dzRaw & zMask;
+      let cp = mvpOrigin + mvp0 * f32(dx) + mvp1 * f32(dy) + mvp2 * f32(dz);
       if (cp.w > 1e-4) {
         let invW = 1.0 / cp.w;
         smPos[vi] = vec4<f32>(cp.xyz * invW, cp.w);
@@ -229,26 +240,25 @@ fn tri_cull_scene(
             let maxNx = max(max(p0.x, p1.x), p2.x);
             let minNy = min(min(p0.y, p1.y), p2.y);
             let maxNy = max(max(p0.y, p1.y), p2.y);
-            let minNz = min(min(p0.z, p1.z), p2.z);
-            let maxNz = max(max(p0.z, p1.z), p2.z);
-            // 2. Exact clip-space frustum cull
-            if (maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 || maxNz < 0.0 || minNz > 1.0) {
+            // 2. Exact clip-space X/Y frustum + subpixel pixel-center coverage cull BEFORE computing Z bounds!
+            if (
+              maxNx < -1.0 || minNx > 1.0 || maxNy < -1.0 || minNy > 1.0 ||
+              ceil(minNx * halfVpW + biasX0) > floor(maxNx * halfVpW + biasX1) ||
+              ceil(biasY0 - maxNy * halfVpH) > floor(biasY1 - minNy * halfVpH)
+            ) {
               keep = false;
             } else {
-              // 3. Conservative subpixel pixel-center coverage test (1/256 px guard)
-              let uvX0 = minNx * 0.5 + 0.5;
-              let uvX1 = maxNx * 0.5 + 0.5;
-              let uvY0 = 0.5 - maxNy * 0.5;
-              let uvY1 = 0.5 - minNy * 0.5;
-              if (ceil(uvX0 * vpW - 0.504) > floor(uvX1 * vpW - 0.496) || ceil(uvY0 * vpH - 0.504) > floor(uvY1 * vpH - 0.496)) {
+              let minNz = min(min(p0.z, p1.z), p2.z);
+              let maxNz = max(max(p0.z, p1.z), p2.z);
+              if (maxNz < 0.0 || minNz > 1.0) {
                 keep = false;
               } else if (doTriHiz) {
                 // 4. Monotone 1-tap early-out + mip-0 fast-path conservative per-triangle Hi-Z cull
                 // (visible front-surface micro-tris exit in 1 textureLoad & 0 log2 SFU ops!)
-                let uvMinX = clamp(uvX0, 0.0, 1.0);
-                let uvMaxX = clamp(uvX1, 0.0, 1.0);
-                let uvMinY = clamp(uvY0, 0.0, 1.0);
-                let uvMaxY = clamp(uvY1, 0.0, 1.0);
+                let uvMinX = clamp(minNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMaxX = clamp(maxNx * 0.5 + 0.5, 0.0, 1.0);
+                let uvMinY = clamp(0.5 - maxNy * 0.5, 0.0, 1.0);
+                let uvMaxY = clamp(0.5 - minNy * 0.5, 0.0, 1.0);
                 let rw = (uvMaxX - uvMinX) * hizWF;
                 let rh = (uvMaxY - uvMinY) * hizHF;
                 let maxDim = max(rw, rh);
@@ -285,7 +295,7 @@ fn tri_cull_scene(
         }
       }
       if (keep) {
-        packedVis = (groupIdPlus1 << 27u) | ((visIdx & 0xFFFFFu) << 7u) | (lid.x & 0x7Fu);
+        packedVis = (groupIdPlus1 << 26u) | ((visIdx & 0x7FFFFu) << 7u) | (lid.x & 0x7Fu);
         packedIdx = (i0 & 0x3FFu) | ((i1 & 0x3FFu) << 10u) | ((i2 & 0x3FFu) << 20u);
         atomicOr(&smMask[lid.x >> 5u], 1u << (lid.x & 31u));
       }

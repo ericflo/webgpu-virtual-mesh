@@ -1,3 +1,5 @@
+export { prepareSceneSource, type PreparedSceneSource } from './scene-source.ts';
+export { requestVirtualMeshDevice, type VirtualMeshDevice } from './device.ts';
 // Public reusable WebGPU Virtualized Geometry Library API
 // Zero demo/scene coupling — any WebGPU game or engine can import directly from this entry point.
 
@@ -17,7 +19,11 @@ export {
   buildNormalMat4,
   evaluateKeyframedTour,
   type SceneCameraBookmark,
+  type SceneHdrOverlayContext,
+  type SceneMainPassOverlayContext,
+  type SceneOverlayHooks,
   type SceneShadowBounds,
+  type SceneShadowOverlayContext,
   type SceneTourKeyframe,
   type SceneVolumetricConfig,
   type VirtualMeshAssetSpec,
@@ -30,6 +36,7 @@ export { GpuPagePool, type IPagePool, type PoolUploadStats } from './gpu-pool.ts
 export {
   StreamingManager,
   type NetworkSimulationConfig,
+  type StreamingLookaheadOptions,
   type StreamingStats,
 } from './streaming-manager.ts';
 export { MultiAssetStreamCoordinator } from './multi-stream.ts';
@@ -40,7 +47,7 @@ export {
   type FeedbackSnapshot,
   type GpuFrameStats,
 } from './feedback.ts';
-export { HdrPostProcessor } from './postprocess.ts';
+export { HdrPostProcessor, selectHdrRenderFormat } from './postprocess.ts';
 export {
   OrbitCamera,
   extractFrustumPlanesWebGPU,

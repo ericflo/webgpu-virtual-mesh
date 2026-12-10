@@ -429,13 +429,17 @@ async function run() {
   const flightFallbacks = [];
   const flightGpuMs = [];
   const flightCpuMs = [];
+  const flightEncodeMs = [];
   const flightFrames = 260;
   for (let i = 0; i < flightFrames; i++) {
     const pose = evalFlightPose(i / (flightFrames - 1));
-    await page.evaluate(({ eye, target, fov }) => {
+    const encodeMs = await page.evaluate(({ eye, target, fov }) => {
       window.__vgmBench.setCanyonLookAt(eye, target, fov);
+      const start = performance.now();
       window.__vgmBench.stepFrame();
+      return performance.now() - start;
     }, pose);
+    flightEncodeMs.push(encodeMs);
     await new Promise((r) => setTimeout(r, 25)); // ~40 Hz wall-clock flight (~6.5s high-speed 2-lap sweep!)
     const t = await page.evaluate(() => window.__vgmBench.getTelemetry());
     if (t) {
@@ -643,6 +647,8 @@ async function run() {
       p95Fallbacks: Number(percentile(flightFallbacks, 95).toFixed(0)),
       avgGpuMs: Number(mean(flightGpuMs).toFixed(2)),
       p95CpuMs: Number(percentile(flightCpuMs, 95).toFixed(3)),
+      // The HUD's cpuEncodeMs above is exponentially smoothed. This sample times each frame directly.
+      p95FrameEncodeMs: Number(percentile(flightEncodeMs, 95).toFixed(3)),
       vramMB: s2Stats.vramMB,
       budgetMB: s2Stats.budgetMB,
     },

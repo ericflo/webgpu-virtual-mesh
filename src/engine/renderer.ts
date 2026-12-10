@@ -1,20 +1,23 @@
+import type { PreparedSceneSource } from './scene-source.ts';
+import { requestVirtualMeshDevice, type VirtualMeshDevice } from './device.ts';
 import cullSelectWgsl from './shaders/cull_select.wgsl?raw';
 import hizBuildWgsl from './shaders/hiz_build.wgsl?raw';
 import renderMeshWgsl from './shaders/render_mesh.wgsl?raw';
 
 import { GpuFeedbackRing, type GpuFrameStats } from './feedback.ts';
 import { GpuPagePool } from './gpu-pool.ts';
-import { OrbitCamera, type CameraPose } from './math.ts';
+import { OrbitCamera, type CameraPose, type Vec3 } from './math.ts';
 import {
   StreamingManager,
   type NetworkSimulationConfig,
+  type StreamingLookaheadOptions,
   type StreamingStats,
 } from './streaming-manager.ts';
 import type { VgmMetadata } from './vgm-format.ts';
 import { VirtualMeshSceneRenderer, type FreeFlyInputs } from './scene-renderer.ts';
-import type { VirtualMeshSceneDefinition } from './scene-types.ts';
+import type { SceneOverlayHooks, VirtualMeshSceneDefinition } from './scene-types.ts';
 import { getSharedDecodePool } from './decode-pool.ts';
-import { HdrPostProcessor } from './postprocess.ts';
+import { HdrPostProcessor, selectHdrRenderFormat } from './postprocess.ts';
 import { fetchStaticAssetMeta, planVgsRangesForAsset } from './static-range-source.ts';
 import type { VgsAssetIndex } from './vgs-codec.ts';
 
@@ -86,6 +89,7 @@ interface HizPyramidResources {
   hizTex: GPUTexture;
   hizFullView: GPUTextureView;
   mipParamBuffers: GPUBuffer[];
+  mip0Pipeline: GPUComputePipeline;
   mip0BindGroup: GPUBindGroup;
   hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }>;
 }
@@ -97,6 +101,7 @@ export class VirtualMeshRenderer {
   device!: GPUDevice;
   context!: GPUCanvasContext;
   canvasFormat!: GPUTextureFormat;
+  hdrFormat: GPUTextureFormat = 'rgba16float';
   hasTimestampQuery = false;
   adapterVendor = 'unknown';
   adapterArch = 'unknown';
@@ -123,6 +128,10 @@ export class VirtualMeshRenderer {
   private uniformArrayBuf = new ArrayBuffer(UNIFORM_BUFFER_SIZE);
   private uniformF32 = new Float32Array(this.uniformArrayBuf);
   private uniformU32 = new Uint32Array(this.uniformArrayBuf);
+  private selectionUniformsMatch = false;
+  private steadyCutPool: GpuPagePool | null = null;
+  private steadyCutRevision = -1;
+  private uploadedUniforms = new Uint32Array(UNIFORM_BUFFER_SIZE / 4);
 
   private clusterMetaBuffer: GPUBuffer | null = null;
   private visibleClustersBuffer: GPUBuffer | null = null;
@@ -147,6 +156,7 @@ export class VirtualMeshRenderer {
   private preparePhase2Pipeline!: GPUComputePipeline;
   private cullPhase2Pipeline!: GPUComputePipeline;
   private cullWarmupRequestsPipeline!: GPUComputePipeline;
+  private hizMip0FourPipeline!: GPUComputePipeline;
   private hizMip0Pipeline!: GPUComputePipeline;
   private hizReducePipeline!: GPUComputePipeline;
   private hizReduce4Pipeline!: GPUComputePipeline;
@@ -159,6 +169,7 @@ export class VirtualMeshRenderer {
   private skyPipelineRgba8!: GPURenderPipeline;
 
   private postProcessor!: HdrPostProcessor;
+  private studioPipelinesReady?: Promise<void>;
 
   private computeBGL0!: GPUBindGroupLayout;
   private computeBGL1!: GPUBindGroupLayout;
@@ -185,6 +196,7 @@ export class VirtualMeshRenderer {
   private lastSteadyBypassCount = -1;
 
   // Optional GPU timestamp query ring (8 timestamps: 0-1 p1 cull, 2-3 p1 draw, 4-5 hiz+p2 cull, 6-7 p2 draw+hiz)
+  private gpuTimingEnabled = true;
   private querySet: GPUQuerySet | null = null;
   private queryResolveBuf: GPUBuffer | null = null;
   private queryReadSlots: Array<{ buf: GPUBuffer; busy: boolean }> = [];
@@ -237,39 +249,15 @@ export class VirtualMeshRenderer {
     this.canvas = canvas;
   }
 
-  async init(): Promise<void> {
+  async init(preparedDevice?: Promise<VirtualMeshDevice>): Promise<void> {
+    const deviceReady = preparedDevice ?? requestVirtualMeshDevice();
     getSharedDecodePool().warmUp();
-    if (!navigator.gpu) {
-      throw new Error('WebGPU is not available in this browser.');
-    }
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) {
-      throw new Error('Failed to acquire a WebGPU adapter.');
-    }
-
-    if (adapter.info) {
-      this.adapterVendor = adapter.info.vendor || 'unknown';
-      this.adapterArch = adapter.info.architecture || 'unknown';
-    }
-
-    const requiredFeatures: GPUFeatureName[] = [];
-    if (adapter.features.has('timestamp-query')) {
-      requiredFeatures.push('timestamp-query');
-      this.hasTimestampQuery = true;
-    }
-
-    const requiredLimits: Record<string, number> = {
-      maxStorageBufferBindingSize: Math.min(
-        adapter.limits.maxStorageBufferBindingSize,
-        512 * 1024 * 1024
-      ),
-      maxBufferSize: Math.min(adapter.limits.maxBufferSize, 512 * 1024 * 1024),
-    };
-
-    this.device = await adapter.requestDevice({
-      requiredFeatures,
-      requiredLimits,
-    });
+    const { adapter, device } = await deviceReady;
+    this.device = device;
+    this.hasTimestampQuery = device.features.has('timestamp-query');
+    this.adapterVendor = adapter.info?.vendor || 'unknown';
+    this.adapterArch = adapter.info?.architecture || 'unknown';
+    this.hdrFormat = selectHdrRenderFormat(this.device);
 
     this.device.addEventListener('uncapturederror', (ev) => {
       const msg = (ev as GPUUncapturedErrorEvent).error?.message ?? 'Unknown WebGPU error';
@@ -289,10 +277,32 @@ export class VirtualMeshRenderer {
       alphaMode: 'opaque',
     });
 
-    this.createSharedBuffersAndPipelines();
+    if (this.hasTimestampQuery) {
+      this.querySet = this.device.createQuerySet({
+        label: 'vgm-timestamps',
+        type: 'timestamp',
+        count: 16,
+      });
+      this.queryResolveBuf = this.device.createBuffer({
+        label: 'vgm-timestamp-resolve',
+        size: 16 * 8,
+        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+      });
+      this.queryReadSlots = [0, 1, 2].map((i) => ({
+        buf: this.device.createBuffer({
+          label: `vgm-timestamp-read-${i}`,
+          size: 16 * 8,
+          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+        }),
+        busy: false,
+      }));
+      this.gpuTiming.supported = true;
+    }
   }
 
-  private createSharedBuffersAndPipelines(): void {
+  private async createStudioBuffersAndPipelines(): Promise<void> {
+    const pending: Promise<void>[] = [];
+    this.uploadedUniforms.fill(0);
     this.uniformBuffer = this.device.createBuffer({
       label: 'vgm-uniforms',
       size: UNIFORM_BUFFER_SIZE,
@@ -357,31 +367,31 @@ export class VirtualMeshRenderer {
       bindGroupLayouts: [this.computeBGL0, this.computeBGL1],
     });
 
-    this.resetPipeline = this.device.createComputePipeline({
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-reset-indirect',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'reset_indirect' },
-    });
-    this.cullPhase1Pipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.resetPipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-cull-phase1',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'cull_phase1' },
-    });
-    this.preparePhase2Pipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.cullPhase1Pipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-prepare-phase2',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'prepare_phase2_dispatch' },
-    });
-    this.cullPhase2Pipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.preparePhase2Pipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-cull-phase2',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'cull_phase2' },
-    });
-    this.cullWarmupRequestsPipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.cullPhase2Pipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-cull-warmup-requests',
       layout: computeLayout,
       compute: { module: cullModule, entryPoint: 'cull_warmup_requests' },
-    });
+    }).then(pipeline => { this.cullWarmupRequestsPipeline = pipeline; }));
 
     // Hi-Z Build Pipelines
     this.hizMip0BGL = this.device.createBindGroupLayout({
@@ -447,21 +457,26 @@ export class VirtualMeshRenderer {
       ],
     });
 
-    this.hizMip0Pipeline = this.device.createComputePipeline({
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-hiz-mip0',
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizMip0BGL] }),
       compute: { module: hizModule, entryPoint: 'build_mip0' },
-    });
-    this.hizReducePipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.hizMip0Pipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
+      label: 'vgm-hiz-mip0-four',
+      layout: 'auto',
+      compute: { module: hizModule, entryPoint: 'build_mip0_4' },
+    }).then(pipeline => { this.hizMip0FourPipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-hiz-reduce',
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizReduceBGL] }),
       compute: { module: hizModule, entryPoint: 'reduce_mip' },
-    });
-    this.hizReduce4Pipeline = this.device.createComputePipeline({
+    }).then(pipeline => { this.hizReducePipeline = pipeline; }));
+    pending.push(this.device.createComputePipelineAsync({
       label: 'vgm-hiz-reduce4',
       layout: this.device.createPipelineLayout({ bindGroupLayouts: [this.hizReduce4BGL] }),
       compute: { module: hizModule, entryPoint: 'reduce_mip4' },
-    });
+    }).then(pipeline => { this.hizReduce4Pipeline = pipeline; }));
 
     this.renderBGL = this.device.createBindGroupLayout({
       label: 'vgm-render-bgl',
@@ -476,14 +491,13 @@ export class VirtualMeshRenderer {
         { binding: 3, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
       ],
     });
-    this.postProcessor = new HdrPostProcessor(this.device, this.canvasFormat);
 
     const renderLayout = this.device.createPipelineLayout({
       bindGroupLayouts: [this.renderBGL],
     });
 
-    const makeRenderPipelines = (colorFormat: GPUTextureFormat) => {
-      const shadedPipe = this.device.createRenderPipeline({
+    const makeRenderPipelines = async (colorFormat: GPUTextureFormat) => {
+      const shadedPipe = this.device.createRenderPipelineAsync({
         label: `vgm-mesh-shaded-${colorFormat}`,
         layout: renderLayout,
         vertex: { module: renderModule, entryPoint: 'vs_main_shaded' },
@@ -504,7 +518,7 @@ export class VirtualMeshRenderer {
         },
       });
 
-      const debugPipe = this.device.createRenderPipeline({
+      const debugPipe = this.device.createRenderPipelineAsync({
         label: `vgm-mesh-debug-${colorFormat}`,
         layout: renderLayout,
         vertex: { module: renderModule, entryPoint: 'vs_main' },
@@ -525,7 +539,7 @@ export class VirtualMeshRenderer {
         },
       });
 
-      const skyPipe = this.device.createRenderPipeline({
+      const skyPipe = this.device.createRenderPipelineAsync({
         label: `vgm-sky-${colorFormat}`,
         layout: renderLayout,
         vertex: { module: renderModule, entryPoint: 'vs_sky' },
@@ -544,46 +558,14 @@ export class VirtualMeshRenderer {
           depthCompare: 'less-equal',
         },
       });
-      return { shadedPipe, debugPipe, skyPipe };
+      return Promise.all([shadedPipe, debugPipe, skyPipe]);
     };
 
-    const canvasPipes = makeRenderPipelines(this.canvasFormat);
-    this.renderPipelineShadedCanvas = canvasPipes.shadedPipe;
-    this.renderPipelineDebugCanvas = canvasPipes.debugPipe;
-    this.skyPipelineCanvas = canvasPipes.skyPipe;
-
-    if (this.canvasFormat === 'rgba8unorm') {
-      this.renderPipelineShadedRgba8 = this.renderPipelineShadedCanvas;
-      this.renderPipelineDebugRgba8 = this.renderPipelineDebugCanvas;
-      this.skyPipelineRgba8 = this.skyPipelineCanvas;
-    } else {
-      const offPipes = makeRenderPipelines('rgba8unorm');
-      this.renderPipelineShadedRgba8 = offPipes.shadedPipe;
-      this.renderPipelineDebugRgba8 = offPipes.debugPipe;
-      this.skyPipelineRgba8 = offPipes.skyPipe;
-    }
-
-    if (this.hasTimestampQuery) {
-      this.querySet = this.device.createQuerySet({
-        label: 'vgm-timestamps',
-        type: 'timestamp',
-        count: 16,
-      });
-      this.queryResolveBuf = this.device.createBuffer({
-        label: 'vgm-timestamp-resolve',
-        size: 16 * 8,
-        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
-      });
-      this.queryReadSlots = [0, 1, 2].map((i) => ({
-        buf: this.device.createBuffer({
-          label: `vgm-timestamp-read-${i}`,
-          size: 16 * 8,
-          usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-        }),
-        busy: false,
-      }));
-      this.gpuTiming.supported = true;
-    }
+    const canvas = makeRenderPipelines(this.canvasFormat);
+    const offscreen = this.canvasFormat === 'rgba8unorm' ? canvas : makeRenderPipelines('rgba8unorm');
+    const [canvasPipelines, offscreenPipelines] = await Promise.all([canvas, offscreen, ...pending]);
+    [this.renderPipelineShadedCanvas, this.renderPipelineDebugCanvas, this.skyPipelineCanvas] = canvasPipelines;
+    [this.renderPipelineShadedRgba8, this.renderPipelineDebugRgba8, this.skyPipelineRgba8] = offscreenPipelines;
   }
 
   private ensureDepthAndHiZ(width: number, height: number): HizPyramidResources {
@@ -641,18 +623,30 @@ export class VirtualMeshRenderer {
     };
 
     const p0 = makeParamBuf(width, height, hizW0, hizH0);
+    // The fused kernel writes four complete mips per 8x8 workgroup.
+    // Both base dimensions are powers of two, so 8 or larger is exactly divisible.
+    const fourMips = hizW0 >= 8 && hizH0 >= 8;
+    const mip0Pipeline = fourMips ? this.hizMip0FourPipeline : this.hizMip0Pipeline;
+    const entries: GPUBindGroupEntry[] = [
+      { binding: 0, resource: { buffer: p0 } },
+      { binding: 1, resource: depthView },
+      { binding: 2, resource: mipViews[0] },
+    ];
+    if (fourMips) {
+      entries.push(
+        { binding: 4, resource: mipViews[1] },
+        { binding: 5, resource: mipViews[2] },
+        { binding: 6, resource: mipViews[3] }
+      );
+    }
     const mip0BindGroup = this.device.createBindGroup({
       label: 'vgm-hiz-mip0-bg',
-      layout: this.hizMip0BGL,
-      entries: [
-        { binding: 0, resource: { buffer: p0 } },
-        { binding: 1, resource: depthView },
-        { binding: 2, resource: mipViews[0] },
-      ],
+      layout: mip0Pipeline.getBindGroupLayout(0),
+      entries,
     });
 
     const hizSteps: Array<{ is4Mip: boolean; bg: GPUBindGroup; wgX: number; wgY: number }> = [];
-    for (let m = 1; m < mipCount; ) {
+    for (let m = fourMips ? 4 : 1; m < mipCount; ) {
       const dst1 = mipSizes[m];
       if (m + 3 < mipCount && dst1.w >= 8 && dst1.h >= 8 && (dst1.w & 7) === 0 && (dst1.h & 7) === 0) {
         hizSteps.push({
@@ -703,6 +697,7 @@ export class VirtualMeshRenderer {
       hizTex,
       hizFullView,
       mipParamBuffers,
+      mip0Pipeline,
       mip0BindGroup,
       hizSteps,
     };
@@ -712,6 +707,7 @@ export class VirtualMeshRenderer {
   }
 
   private destroyHizResources(): void {
+    this.steadyCutPool = null;
     if (!this.hizRes) return;
     this.hizRes.depthTex.destroy();
     this.hizRes.hizTex.destroy();
@@ -721,7 +717,7 @@ export class VirtualMeshRenderer {
   }
 
   private encodeBuildHiZ(pass: GPUComputePassEncoder, hiz: HizPyramidResources): void {
-    pass.setPipeline(this.hizMip0Pipeline);
+    pass.setPipeline(hiz.mip0Pipeline);
     pass.setBindGroup(0, hiz.mip0BindGroup);
     pass.dispatchWorkgroups(Math.ceil(hiz.hizW0 / 8), Math.ceil(hiz.hizH0 / 8));
 
@@ -769,15 +765,69 @@ export class VirtualMeshRenderer {
     this.sceneFactories.set(id, factory);
   }
 
-  async loadScene(scene: VirtualMeshSceneDefinition, initialCamera?: CameraPose): Promise<void> {
+  getDevice(): GPUDevice {
+    return this.device;
+  }
+
+  getSceneRenderer(): VirtualMeshSceneRenderer | null {
+    return this.sceneRenderer;
+  }
+
+  setSceneOverlayHooks(hooks: SceneOverlayHooks | null): void {
+    if (this.sceneRenderer) {
+      this.sceneRenderer.overlayHooks = hooks;
+    }
+  }
+
+  setDirectCameraLookAt(
+    eye: Vec3,
+    target: Vec3,
+    up: Vec3 = [0, 1, 0],
+    fovYDeg = 48
+  ): void {
+    if (this.isSceneMode && this.sceneRenderer) {
+      this.sceneRenderer.setDirectLookAtCamera(this.camera, eye, target, up, fovYDeg);
+    } else {
+      this.camera.setDirectLookAt(eye, target, up, fovYDeg);
+    }
+  }
+
+  updateSceneInstanceTransform(
+    assetId: string,
+    instanceIndex: number,
+    pos: Vec3,
+    rot: Vec3,
+    scale: Vec3
+  ): boolean {
+    return this.sceneRenderer?.updateInstanceTransform(assetId, instanceIndex, pos, rot, scale) ?? false;
+  }
+
+  setSceneDynamicParams(
+    p0?: [number, number, number, number],
+    p1?: [number, number, number, number],
+    p2?: [number, number, number]
+  ): void {
+    this.sceneRenderer?.setDynamicParams(p0, p1, p2);
+  }
+
+  setStreamingLookaheadPos(pos: Vec3 | null, options?: StreamingLookaheadOptions): void {
+    this.sceneRenderer?.setStreamingLookaheadPos(pos, options);
+  }
+
+  async loadScene(input: VirtualMeshSceneDefinition | PreparedSceneSource, initialCamera?: CameraPose): Promise<void> {
+    const [scene, source] = 'scene' in input ? [input.scene, input] : [input, undefined];
     this.unloadAsset();
     this.isSceneMode = true;
-    this.sceneRenderer = new VirtualMeshSceneRenderer(this.device, scene);
-    await this.sceneRenderer.load(this.settings.memoryBudgetMB);
-    this.camera.near = 0.25;
-    this.camera.far = 950.0;
+    const renderer = new VirtualMeshSceneRenderer(this.device, scene);
+    this.sceneRenderer = renderer;
+    const loading = renderer.load(this.settings.memoryBudgetMB, source);
+    this.postProcessor ??= new HdrPostProcessor(this.device, this.canvasFormat);
+    await loading;
+    if (this.sceneRenderer !== renderer) return;
+    this.camera.near = scene.cameraNear ?? 0.25;
+    this.camera.far = scene.cameraFar ?? 950.0;
     this.camera.minDistance = 0.85;
-    this.camera.maxDistance = 380.0;
+    this.camera.maxDistance = Math.max(380.0, (scene.cameraFar ?? 950.0) * 0.4);
     this.camera.fovYDeg = scene.bookmarks[0]?.fovYDeg ?? 46.0;
     this.camera.clearDirectLookAt();
     if (initialCamera) {
@@ -797,7 +847,10 @@ export class VirtualMeshRenderer {
     }
     this.unloadAsset();
 
-    const loaded = await fetchStaticAssetMeta(assetId);
+    const [loaded] = await Promise.all([
+      fetchStaticAssetMeta(assetId),
+      this.studioPipelinesReady ??= this.createStudioBuffersAndPipelines(),
+    ]);
     const meta = loaded.meta;
     this.vgsIndex = loaded.vgsIndex;
     this.meta = meta;
@@ -923,6 +976,7 @@ export class VirtualMeshRenderer {
     }
     if (!this.meta) return;
 
+    this.steadyCutPool = null;
     this.streaming?.destroy();
     this.pool?.destroy();
 
@@ -1015,7 +1069,12 @@ export class VirtualMeshRenderer {
     this.settings.freezeLodCamera = freeze;
   }
 
+  setGpuTimingEnabled(enabled: boolean): void {
+    this.gpuTimingEnabled = Boolean(enabled);
+  }
+
   invalidateHiZ(): void {
+    this.steadyCutPool = null;
     this.prevHizValid = false;
     this.stationarySteadyFrames = 0;
     this.cameraMovingFrames = 24;
@@ -1030,7 +1089,7 @@ export class VirtualMeshRenderer {
     hiz: HizPyramidResources,
     usePrevHiZ: boolean,
     skipPhase2 = false
-  ): void {
+  ): number {
     const meta = this.meta!;
     const f32 = this.uniformF32;
     const u32 = this.uniformU32;
@@ -1111,15 +1170,41 @@ export class VirtualMeshRenderer {
     u32[138] = this.bucketCaps[2];
     u32[139] = this.bucketCaps[3];
 
-    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformArrayBuf);
+    // A stationary frame usually changes only the frame counter and time.
+    // Compare bits so matrix, pool and reference-capture changes are included.
+    const previous = this.uploadedUniforms;
+    let first = 0;
+    let end = u32.length;
+    while (first < end && u32[first] === previous[first]) first++;
+    if (first === end) {
+      this.selectionUniformsMatch = true;
+      return 0;
+    }
+    while (u32[end - 1] === previous[end - 1]) end--;
+    // Only the frame counter and elapsed time may vary for an identical cut.
+    this.selectionUniformsMatch =
+      first >= 120 && end <= 125 &&
+      u32[121] === previous[121] && u32[122] === previous[122] && u32[123] === previous[123];
+    const offset = first * 4;
+    const size = (end - first) * 4;
+    this.device.queue.writeBuffer(this.uniformBuffer, offset, this.uniformArrayBuf, offset, size);
+    previous.set(u32);
+    return size;
   }
+
+  private canReuseStudioCut(pool: GpuPagePool): boolean {
+    return this.selectionUniformsMatch && this.steadyCutPool === pool && this.steadyCutRevision === pool.tableRevision;
+  }
+
+  private readonly sceneEncoderDesc: GPUCommandEncoderDescriptor = { label: 'vgm-scene-frame' };
+  private readonly submitSingleCmd: [GPUCommandBuffer] = [null as unknown as GPUCommandBuffer];
 
   renderFrame(snapCamera = false): void {
     if (this.isSceneMode && this.sceneRenderer) {
       const now = performance.now();
       const dtSec = Math.max(0.0001, (now - this.lastFrameTimestamp) * 0.001);
       this.lastFrameTimestamp = now;
-      const cpuStart = performance.now();
+      const cpuStart = now;
 
       const width = Math.max(1, this.canvas.width);
       const height = Math.max(1, this.canvas.height);
@@ -1128,12 +1213,12 @@ export class VirtualMeshRenderer {
       }
 
       const canvasView = this.context.getCurrentTexture().createView();
-      const timeSec = performance.now() * 0.001 - this.startTimeSec;
-      const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+      const timeSec = now * 0.001 - this.startTimeSec;
+      const useTimestamps = this.gpuTimingEnabled && this.hasTimestampQuery && this.querySet !== null;
       const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
       const recordTs = querySlotIdx >= 0;
 
-      const encoder = this.device.createCommandEncoder({ label: 'vgm-scene-frame' });
+      const encoder = this.device.createCommandEncoder(this.sceneEncoderDesc);
       const res = this.sceneRenderer.renderFrame(
         encoder,
         this.camera,
@@ -1160,12 +1245,12 @@ export class VirtualMeshRenderer {
         );
       }
 
-      this.device.queue.submit([encoder.finish()]);
+      this.submitSingleCmd[0] = encoder.finish();
+      this.device.queue.submit(this.submitSingleCmd);
+      this.submitSingleCmd[0] = null as unknown as GPUCommandBuffer;
       this.frameIndex = res.frameIndex;
 
-      if (res.pendingFeedbackSlot >= 0) {
-        this.sceneRenderer.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
-      }
+      this.sceneRenderer.beginFeedbackReadbacks(res.pendingFeedbackSlot, res.frameIndex);
       if (recordTs && res.tsMask !== 0) {
         this.readTimestampSlotAsync(querySlotIdx, false, true, res.tsMask);
       }
@@ -1204,9 +1289,6 @@ export class VirtualMeshRenderer {
     this.frameIndex++;
 
     const uploadStats = this.streaming.flushReadyInstalls(this.frameIndex);
-    this.lastCpuToGpuBytes = UNIFORM_BUFFER_SIZE + uploadStats.bytesUploaded;
-    this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
-    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
 
     const doTwoPhaseHiZ =
       this.settings.enableOcclusionCulling && !this.settings.freezeLodCamera;
@@ -1242,7 +1324,23 @@ export class VirtualMeshRenderer {
     }
     const runPhase2 = doTwoPhaseHiZ && this.stationarySteadyFrames < 2;
 
-    this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    const uniformBytes = this.writeUniforms(width, height, false, this.pool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    this.lastCpuToGpuBytes = uniformBytes + uploadStats.bytesUploaded;
+    this.steadyStateBytesWindow.push(this.lastCpuToGpuBytes);
+    if (this.steadyStateBytesWindow.length > 12) this.steadyStateBytesWindow.shift();
+
+    const activeStreaming =
+      this.cameraMovingFrames > 0 || !this.streaming.isConverged() || uploadStats.pagesInstalled > 0;
+    const feedbackInterval = activeStreaming ? 1 : 16;
+    const stats = this.feedback.getLatest()?.stats;
+    const steadyCut = usePrevHiZ && !runPhase2 && !activeStreaming &&
+      stats?.fallbackClusters === 0 && stats.requestedPages === 0;
+    // Reuse the indirect draws between feedback samples. On a readback frame,
+    // run the cull to refresh the visible pages' LRU stamps for the streamer.
+    const reuseCut = steadyCut && this.canReuseStudioCut(this.pool) &&
+      !this.feedback.canEncode(this.frameIndex, feedbackInterval);
+    this.steadyCutPool = steadyCut ? this.pool : null;
+    this.steadyCutRevision = this.pool.tableRevision;
 
     const canvasView = this.context.getCurrentTexture().createView();
     const colorView = canvasView;
@@ -1252,13 +1350,13 @@ export class VirtualMeshRenderer {
 
     const encoder = this.device.createCommandEncoder({ label: 'vgm-frame' });
 
-    const useTimestamps = this.hasTimestampQuery && this.querySet !== null;
+    const useTimestamps = this.gpuTimingEnabled && this.hasTimestampQuery && this.querySet !== null;
     const querySlotIdx = useTimestamps ? this.acquireTimestampSlot() : -1;
     const recordTs = querySlotIdx >= 0;
     const totalWg = Math.ceil(this.meta.header.totalClusters / 64);
 
     // Clear per-frame group requests BEFORE Phase 1 culling so stats.requestedPages is 100% exact every frame!
-    if (this.pageRequestBuffer) {
+    if (!reuseCut && this.pageRequestBuffer) {
       encoder.clearBuffer(this.pageRequestBuffer);
     }
 
@@ -1275,15 +1373,17 @@ export class VirtualMeshRenderer {
           }
         : {}),
     });
-    p1Compute.setBindGroup(0, this.computeBG0);
-    p1Compute.setBindGroup(1, this.computeBG1);
-    p1Compute.setPipeline(this.resetPipeline);
-    p1Compute.dispatchWorkgroups(1);
-    p1Compute.setPipeline(this.cullPhase1Pipeline);
-    p1Compute.dispatchWorkgroups(totalWg);
-    if (runPhase2 && usePrevHiZ) {
-      p1Compute.setPipeline(this.preparePhase2Pipeline);
+    if (!reuseCut) {
+      p1Compute.setBindGroup(0, this.computeBG0);
+      p1Compute.setBindGroup(1, this.computeBG1);
+      p1Compute.setPipeline(this.resetPipeline);
       p1Compute.dispatchWorkgroups(1);
+      p1Compute.setPipeline(this.cullPhase1Pipeline);
+      p1Compute.dispatchWorkgroups(totalWg);
+      if (runPhase2 && usePrevHiZ) {
+        p1Compute.setPipeline(this.preparePhase2Pipeline);
+        p1Compute.dispatchWorkgroups(1);
+      }
     }
     p1Compute.end();
 
@@ -1410,14 +1510,6 @@ export class VirtualMeshRenderer {
     // 6. Throttled non-blocking GPU->CPU residency feedback copy
     //    Poll every frame during active streaming/motion for minimal convergence latency,
     //    then throttle to every 16 frames once converged & stationary!
-    const latestFb = this.feedback.getLatest();
-    const hasFallbacks = latestFb !== null && latestFb.stats.fallbackClusters > 0 && !this.streaming.isConverged();
-    const activeStreaming =
-      this.cameraMovingFrames > 0 ||
-      !this.streaming.isConverged() ||
-      uploadStats.pagesInstalled > 0 ||
-      hasFallbacks;
-    const feedbackInterval = activeStreaming ? 1 : 16;
     const fbSlot = this.feedback.encodeIfReady(
       encoder,
       this.controlBuffer,
@@ -1476,6 +1568,16 @@ export class VirtualMeshRenderer {
     return -1;
   }
 
+  private static tsDeltaMs(ts: BigUint64Array, a: number, b: number): number {
+    const t0 = ts[a];
+    const t1 = ts[b];
+    return t1 > t0 ? Number(t1 - t0) * 1e-6 : 0;
+  }
+
+  private static smoothTimingMs(prev: number | undefined, cur: number): number {
+    return prev === undefined || prev === 0 ? cur : prev * 0.8 + cur * 0.2;
+  }
+
   private readTimestampSlotAsync(
     slotIdx: number,
     twoPhase: boolean,
@@ -1488,72 +1590,62 @@ export class VirtualMeshRenderer {
       .mapAsync(GPUMapMode.READ)
       .then(() => {
         const ts = new BigUint64Array(slot.buf.getMappedRange());
-        const deltaMs = (a: number, b: number) => (ts[b] > ts[a] ? Number(ts[b] - ts[a]) * 1e-6 : 0);
-        const cullMs = sceneTsMask === 0 || (sceneTsMask & 1) !== 0 ? deltaMs(0, 1) : 0;
-        const p1RenderMs = sceneTsMask === 0 || (sceneTsMask & 2) !== 0 ? deltaMs(2, 3) : 0;
+        const cullMs = sceneTsMask === 0 || (sceneTsMask & 1) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 0, 1) : 0;
+        const p1RenderMs = sceneTsMask === 0 || (sceneTsMask & 2) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 2, 3) : 0;
         const hizMs =
           (twoPhase || hasGtaoSlot) && (sceneTsMask === 0 || (sceneTsMask & 4) !== 0)
-            ? deltaMs(4, 5)
+            ? VirtualMeshRenderer.tsDeltaMs(ts, 4, 5)
             : 0;
-        const p2RenderMs = twoPhase ? deltaMs(6, 7) : 0;
-        const shadowMs = (sceneTsMask & 8) !== 0 ? deltaMs(6, 7) : 0;
-        const prezMs = (sceneTsMask & 16) !== 0 ? deltaMs(8, 9) : 0;
-        const volMs = (sceneTsMask & 32) !== 0 ? deltaMs(10, 11) : 0;
-        const postMs = (sceneTsMask & 64) !== 0 ? deltaMs(12, 13) : 0;
+        const p2RenderMs = twoPhase ? VirtualMeshRenderer.tsDeltaMs(ts, 6, 7) : 0;
+        const shadowMs = (sceneTsMask & 8) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 6, 7) : 0;
+        const prezMs = (sceneTsMask & 16) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 8, 9) : 0;
+        const volMs = (sceneTsMask & 32) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 10, 11) : 0;
+        const postMs = (sceneTsMask & 64) !== 0 ? VirtualMeshRenderer.tsDeltaMs(ts, 12, 13) : 0;
         slot.buf.unmap();
         slot.busy = false;
 
         const renderMs = p1RenderMs + p2RenderMs;
-        const smooth = (prev: number | undefined, cur: number) =>
-          prev === undefined || prev === 0 ? cur : prev * 0.8 + cur * 0.2;
         if (cullMs < 500 && renderMs < 500 && hizMs < 500 && shadowMs < 500 && prezMs < 500 && volMs < 500 && postMs < 500) {
-          this.gpuTiming.cullMs = smooth(this.gpuTiming.cullMs, cullMs);
-          this.gpuTiming.hizMs = smooth(this.gpuTiming.hizMs, hizMs);
-          this.gpuTiming.renderMs = smooth(this.gpuTiming.renderMs, renderMs);
+          const gt = this.gpuTiming;
+          const raw = this.lastRawGpuTiming;
+          gt.cullMs = VirtualMeshRenderer.smoothTimingMs(gt.cullMs, cullMs);
+          gt.hizMs = VirtualMeshRenderer.smoothTimingMs(gt.hizMs, hizMs);
+          gt.renderMs = VirtualMeshRenderer.smoothTimingMs(gt.renderMs, renderMs);
+          raw.supported = true;
+          raw.cullMs = cullMs;
+          raw.hizMs = hizMs;
+          raw.renderMs = renderMs;
           if (sceneTsMask !== 0) {
             const rawShadow = (sceneTsMask & 8) !== 0 ? shadowMs : 0;
             const rawVol = (sceneTsMask & 32) !== 0 ? volMs : 0;
-            this.lastRawGpuTiming = {
-              supported: true,
-              cullMs,
-              hizMs,
-              renderMs,
-              shadowMs: rawShadow,
-              prezMs,
-              volMs: rawVol,
-              postMs,
-              totalGpuMs: cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs,
-            };
-            this.gpuTiming.shadowMs = (sceneTsMask & 8) !== 0 ? smooth(this.gpuTiming.shadowMs, shadowMs) : (this.gpuTiming.shadowMs ?? 0) * 0.8;
-            this.gpuTiming.prezMs = smooth(this.gpuTiming.prezMs, prezMs);
-            this.gpuTiming.volMs = (sceneTsMask & 32) !== 0 ? smooth(this.gpuTiming.volMs, volMs) : 0;
-            this.gpuTiming.postMs = smooth(this.gpuTiming.postMs, postMs);
-            this.gpuTiming.totalGpuMs =
-              this.gpuTiming.cullMs +
-              (this.gpuTiming.shadowMs ?? 0) +
-              (this.gpuTiming.prezMs ?? 0) +
-              this.gpuTiming.hizMs +
-              this.gpuTiming.renderMs +
-              (this.gpuTiming.volMs ?? 0) +
-              (this.gpuTiming.postMs ?? 0);
+            raw.shadowMs = rawShadow;
+            raw.prezMs = prezMs;
+            raw.volMs = rawVol;
+            raw.postMs = postMs;
+            raw.totalGpuMs = cullMs + rawShadow + prezMs + hizMs + renderMs + rawVol + postMs;
+            gt.shadowMs = (sceneTsMask & 8) !== 0 ? VirtualMeshRenderer.smoothTimingMs(gt.shadowMs, shadowMs) : (gt.shadowMs ?? 0) * 0.8;
+            gt.prezMs = VirtualMeshRenderer.smoothTimingMs(gt.prezMs, prezMs);
+            gt.volMs = (sceneTsMask & 32) !== 0 ? VirtualMeshRenderer.smoothTimingMs(gt.volMs, volMs) : 0;
+            gt.postMs = VirtualMeshRenderer.smoothTimingMs(gt.postMs, postMs);
+            gt.totalGpuMs =
+              gt.cullMs +
+              (gt.shadowMs ?? 0) +
+              (gt.prezMs ?? 0) +
+              gt.hizMs +
+              gt.renderMs +
+              (gt.volMs ?? 0) +
+              (gt.postMs ?? 0);
           } else {
-            this.lastRawGpuTiming = {
-              supported: true,
-              cullMs,
-              hizMs,
-              renderMs,
-              shadowMs: 0,
-              prezMs: 0,
-              volMs: 0,
-              postMs: 0,
-              totalGpuMs: cullMs + hizMs + renderMs,
-            };
-            this.gpuTiming.shadowMs = 0;
-            this.gpuTiming.prezMs = 0;
-            this.gpuTiming.volMs = 0;
-            this.gpuTiming.postMs = 0;
-            this.gpuTiming.totalGpuMs =
-              this.gpuTiming.cullMs + this.gpuTiming.hizMs + this.gpuTiming.renderMs;
+            raw.shadowMs = 0;
+            raw.prezMs = 0;
+            raw.volMs = 0;
+            raw.postMs = 0;
+            raw.totalGpuMs = cullMs + hizMs + renderMs;
+            gt.shadowMs = 0;
+            gt.prezMs = 0;
+            gt.volMs = 0;
+            gt.postMs = 0;
+            gt.totalGpuMs = gt.cullMs + gt.hizMs + gt.renderMs;
           }
         }
       })
@@ -1676,6 +1768,10 @@ export class VirtualMeshRenderer {
     const runPhase2 = doTwoPhaseHiZ && !capCameraMatches;
 
     this.writeUniforms(width, height, referenceMode, activePool, hiz, usePrevHiZ, doTwoPhaseHiZ && !runPhase2);
+    const stableCut = referenceMode || capCameraMatches;
+    const reuseCut = stableCut && this.canReuseStudioCut(activePool);
+    // Captures share the live renderer's indirect and visible-cluster buffers.
+    if (!reuseCut) this.steadyCutPool = null;
 
     const colorTex = this.device.createTexture({
       label: 'vgm-capture-color',
@@ -1732,15 +1828,17 @@ export class VirtualMeshRenderer {
           }
         : {}),
     });
-    p1Compute.setBindGroup(0, computeBG0);
-    p1Compute.setBindGroup(1, this.computeBG1);
-    p1Compute.setPipeline(this.resetPipeline);
-    p1Compute.dispatchWorkgroups(1);
-    p1Compute.setPipeline(this.cullPhase1Pipeline);
-    p1Compute.dispatchWorkgroups(totalWg);
-    if (runPhase2 && usePrevHiZ) {
-      p1Compute.setPipeline(this.preparePhase2Pipeline);
+    if (!reuseCut) {
+      p1Compute.setBindGroup(0, computeBG0);
+      p1Compute.setBindGroup(1, this.computeBG1);
+      p1Compute.setPipeline(this.resetPipeline);
       p1Compute.dispatchWorkgroups(1);
+      p1Compute.setPipeline(this.cullPhase1Pipeline);
+      p1Compute.dispatchWorkgroups(totalWg);
+      if (runPhase2 && usePrevHiZ) {
+        p1Compute.setPipeline(this.preparePhase2Pipeline);
+        p1Compute.dispatchWorkgroups(1);
+      }
     }
     p1Compute.end();
 
@@ -1856,6 +1954,10 @@ export class VirtualMeshRenderer {
     }
 
     this.device.queue.submit([encoder.finish()]);
+    if (stableCut) {
+      this.steadyCutPool = activePool;
+      this.steadyCutRevision = activePool.tableRevision;
+    }
 
     await Promise.all([
       readPixelsBuf.mapAsync(GPUMapMode.READ),
@@ -1962,6 +2064,7 @@ export class VirtualMeshRenderer {
   }
 
   private unloadAsset(): void {
+    this.steadyCutPool = null;
     this.sceneRenderer?.destroy();
     this.sceneRenderer = null;
     this.isSceneMode = false;

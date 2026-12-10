@@ -1,29 +1,17 @@
+import type { PreparedSceneSource } from '../engine/scene-source.ts';
+import { SHOWCASE_WORLDS } from './showcase-worlds.ts';
+import type { VirtualMeshDevice } from '../engine/device.ts';
 import {
-  getStaticBasePath,
   VirtualMeshRenderer,
   type CameraPose,
   type VgmCatalogEntry,
   type VisMode,
 } from '../engine/index.ts';
-import { buildAmberwoodScene } from '../world/amberwood-scene.ts';
-import { buildArchipelagoScene } from '../world/archipelago-scene.ts';
-import { buildSanctumOfTheSunCanyonScene } from '../world/canyon-scene.ts';
-import { buildEmeraldCloisterScene } from '../world/cloister-scene.ts';
-import { buildRimefrostFjordScene } from '../world/fjord-scene.ts';
-
 interface CameraPreset {
   name: string;
   pose?: CameraPose;
   canyonBookmarkId?: string;
 }
-
-const SHOWCASE_WORLD_IDS = new Set([
-  'sanctum_canyon',
-  'rimefrost_fjord',
-  'emerald_cloister',
-  'spire_archipelago',
-  'amberwood_forest',
-]);
 
 const ASSET_PRESETS: Record<string, CameraPreset[]> = {
   sanctum_canyon: [
@@ -155,7 +143,11 @@ function computeQuickDiffMetrics(
   return { psnr, mae, interiorCrackPx };
 }
 
-async function bootstrap() {
+export async function bootstrap(
+  deviceReady: Promise<VirtualMeshDevice>,
+  catalog: VgmCatalogEntry[],
+  initialScene?: PreparedSceneSource
+) {
   const canvas = document.getElementById('gpu-canvas') as HTMLCanvasElement;
   const errorBanner = document.getElementById('error-banner') as HTMLDivElement;
 
@@ -221,18 +213,14 @@ async function bootstrap() {
   };
 
   try {
-    await renderer.init();
+    await renderer.init(deviceReady);
   } catch (err) {
     showError(`WebGPU initialization failed: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
 
   // Register demo showcase multi-asset scenes with the generic virtualized mesh engine
-  renderer.registerSceneFactory('sanctum_canyon', buildSanctumOfTheSunCanyonScene);
-  renderer.registerSceneFactory('rimefrost_fjord', buildRimefrostFjordScene);
-  renderer.registerSceneFactory('emerald_cloister', buildEmeraldCloisterScene);
-  renderer.registerSceneFactory('spire_archipelago', buildArchipelagoScene);
-  renderer.registerSceneFactory('amberwood_forest', buildAmberwoodScene);
+  for (const [id, factory] of SHOWCASE_WORLDS) renderer.registerSceneFactory(id, factory);
 
   const gpuBadge = document.getElementById('gpu-badge') as HTMLSpanElement;
   gpuBadge.textContent =
@@ -255,14 +243,6 @@ async function bootstrap() {
   resizeCanvas();
   window.addEventListener('resize', resizeCanvas);
 
-  // Zero-server static asset catalog (`/static-assets/catalog.json`)
-  let catalog: VgmCatalogEntry[] = [];
-  try {
-    const staticResp = await fetch(`${getStaticBasePath()}/catalog.json`);
-    if (staticResp.ok) catalog = await staticResp.json();
-  } catch {
-    // handled below
-  }
   if (catalog.length === 0) {
     showError('No packed static VGS1 assets found. Run `npm run pack:static` first.');
     return;
@@ -480,7 +460,7 @@ async function bootstrap() {
     }
   };
 
-  const selectAsset = async (assetId: string, explicitPose?: CameraPose) => {
+  const selectAsset = async (assetId: string, explicitPose?: CameraPose, source?: PreparedSceneSource) => {
     if (compareActive) closeCompare();
     const entry = catalog.find((c) => c.id === assetId) ?? catalog[0];
     currentAssetEntry = entry;
@@ -489,7 +469,7 @@ async function bootstrap() {
     populatePresets(entry.id, entry);
 
     // Choose balanced pool budgets per showcase (56 MB for 100M+ tri multi-asset worlds, 24 MB studio)
-    const isShowcaseWorld = SHOWCASE_WORLD_IDS.has(entry.id);
+    const isShowcaseWorld = SHOWCASE_WORLDS.has(entry.id);
     if (!benchMode) {
       const targetMB = isShowcaseWorld ? 56 : 24;
       renderer.settings.memoryBudgetMB = targetMB;
@@ -502,7 +482,8 @@ async function bootstrap() {
       (isShowcaseWorld
         ? undefined
         : ASSET_PRESETS[entry.id]?.[0]?.pose ?? entry.defaultCamera);
-    await renderer.loadAsset(entry.id, defaultPose);
+    if (source) await renderer.loadScene(source, defaultPose);
+    else await renderer.loadAsset(entry.id, defaultPose);
 
     const isScene = renderer.isSceneMode;
     if (isScene) {
@@ -530,7 +511,7 @@ async function bootstrap() {
   };
 
   const initialAsset = urlParams.get('asset') || catalog[0].id;
-  await selectAsset(initialAsset);
+  await selectAsset(initialAsset, undefined, initialScene);
 
   // Wire UI controls
   selAsset.addEventListener('change', () => {
@@ -1157,5 +1138,3 @@ async function bootstrap() {
     },
   };
 }
-
-void bootstrap();

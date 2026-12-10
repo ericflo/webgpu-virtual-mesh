@@ -14,6 +14,15 @@ export interface NetworkSimulationConfig {
   kbps: number;
 }
 
+export interface StreamingLookaheadOptions {
+  /** Max world-space distance (m) from the lookahead point to consider instances (default 260; <= 0 = unlimited). */
+  maxRadius?: number;
+  /** Multiplier on renderer errorThresholdPx for lookahead LOD selection (default 1.5; 1.0 = full render LOD). */
+  errorThresholdScale?: number;
+  /** Relative priority scale in (0, 1) strictly below on-screen GPU demand (default 0.25). */
+  priorityScale?: number;
+}
+
 export interface StreamingStats {
   totalNetworkBytes: number;
   totalWireBytes: number;
@@ -481,21 +490,15 @@ export class StreamingManager {
     }
 
     const useStampPool = 'setProtectedStamp' in this.pool && 'filterAdmissiblePacked' in this.pool;
-    const pGen = ++this.protectedStampGen;
-    if (pGen >= 0x7fffffff) {
-      this.protectedStampArr.fill(0);
-      this.protectedStampGen = 1;
-    }
-    const curPGen = this.protectedStampGen;
 
     // Zero-scan fast-path when GPU reported 0 missing groups!
     if (reportedRequestedGroups === 0) {
       if (useStampPool) {
         (this.pool as unknown as { setProtectedStamp: (s: Uint32Array | null, g: number) => void }).setProtectedStamp(
-          this.protectedStampArr,
-          curPGen
+          null,
+          0
         );
-      } else {
+      } else if (this.protectedAncestors.size > 0) {
         this.protectedAncestors.clear();
       }
       this.lastDemandCount = 0;
@@ -506,6 +509,13 @@ export class StreamingManager {
       }
       return;
     }
+
+    const pGen = ++this.protectedStampGen;
+    if (pGen >= 0x7fffffff) {
+      this.protectedStampArr.fill(0);
+      this.protectedStampGen = 1;
+    }
+    const curPGen = this.protectedStampGen;
 
     // 1. Collect missing visible groups & walk ONLY their narrow 1-2 parent group cone!
     // When DAG groups are topologically ordered (pg < g or pg > g), a single non-recursive linear pass
@@ -1282,7 +1292,8 @@ export class StreamingManager {
       maxGapBytes,
       maxSpanBytes,
       this.netSim.delayMs,
-      this.netSim.kbps
+      this.netSim.kbps,
+      this.pool.maxSlots < this.meta.header.totalPages
     );
     plans.sort((a, b) => {
       const la = a.wireSpanBytes === 0 ? 0 : 1;
@@ -1344,6 +1355,17 @@ export class StreamingManager {
         }
       );
       if (this.destroyed || controller.signal.aborted) return;
+      if (res.fetchedRange && this.vgsIndex) {
+        const index = this.vgsIndex;
+        const bytes = new Uint8Array(res.fetchedRange);
+        const first = index.pidToPhys[plan.pageIds[0]];
+        const last = index.pidToPhys[plan.pageIds[plan.pageIds.length - 1]];
+        for (let i = first; i <= last; i++) {
+          const offset = index.physOffsets[i] - plan.spec.rangeStart;
+          // Each cache entry owns its bytes so eviction releases the full record.
+          this.vgsGapCache.put(index.physToPid[i], bytes.slice(offset, offset + index.physBytes[i]));
+        }
+      }
       this.totalWireBytes += res.wireBytes;
       this.totalNetworkBytes += res.rawBytes;
       if (res.gapPages && res.gapPages.length > 0) {

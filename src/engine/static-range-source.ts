@@ -35,7 +35,7 @@ export interface LoadedStaticAssetMeta {
 
 /**
  * Fetch & decompress a single asset's `VMS1` gzipped metadata (`<base>/meta/<id>.vmt3.gz`)
- * and broadcast its K static rANS codebooks once to all decode workers.
+ * and register its static rANS codebooks with the decode pool.
  */
 export async function fetchStaticAssetMeta(assetId: string): Promise<LoadedStaticAssetMeta> {
   const url = `${_staticBasePath}/meta/${encodeURIComponent(assetId)}.vmt3.gz`;
@@ -69,70 +69,74 @@ export async function fetchStaticAssetMeta(assetId: string): Promise<LoadedStati
  */
 export async function fetchStaticWorldMetas(
   worldId: string,
-  assetIds: string[]
+  assetIds: string[],
+  extraBundleIds?: string[]
 ): Promise<Map<string, LoadedStaticAssetMeta>> {
-  const bundleUrl = `${_staticBasePath}/meta/world_${encodeURIComponent(worldId)}.wmeta.gz`;
-  try {
-    const resp = await fetch(bundleUrl);
-    if (resp.ok) {
-      const gzBuf = await resp.arrayBuffer();
-      const totalWire = gzBuf.byteLength;
-      const rawBuf = await gunzipArrayBuffer(gzBuf);
-      const parsedMap = parseWmt1Bundle(rawBuf);
-      const out = new Map<string, LoadedStaticAssetMeta>();
-      const pool = getSharedDecodePool();
-      const regPromises: Array<Promise<void>> = [];
-
-      // Attribute total bundle wire bytes proportionally across included assets
-      let sumVmtBytes = 0;
-      for (const id of assetIds) {
-        const p = parsedMap.get(id);
-        if (p) sumVmtBytes += p.vmt3Buf.byteLength;
-      }
-
-      for (const id of assetIds) {
-        const p = parsedMap.get(id);
-        if (!p) continue;
-        const share =
-          sumVmtBytes > 0
-            ? Math.round((totalWire * p.vmt3Buf.byteLength) / sumVmtBytes)
-            : Math.round(totalWire / Math.max(1, assetIds.length));
-        const meta = parseVgmMetaPrefix(id, p.vmt3Buf, share);
-        out.set(id, { meta, vgsIndex: p.vgsIndex });
-        if (pool.available) {
-          regPromises.push(
-            pool.registerVgsAsset(
-              id,
-              p.vgsIndex.vgsFlags,
-              p.vgsIndex.numCodebooks,
-              p.vgsIndex.codebookBlob,
-              meta.header.aabbExtent
-            )
-          );
-        }
-      }
-
-      // Fetch any asset not in the world bundle individually
-      const missing = assetIds.filter((id) => !out.has(id));
-      if (missing.length > 0) {
-        const extras = await Promise.all(missing.map((id) => fetchStaticAssetMeta(id)));
-        for (let i = 0; i < missing.length; i++) {
-          out.set(missing[i], extras[i]);
-        }
-      }
-      await Promise.all(regPromises);
-      return out;
-    }
-  } catch {
-    // Fall back to parallel per-asset static meta fetches
-  }
-
-  const loaded = await Promise.all(assetIds.map((id) => fetchStaticAssetMeta(id)));
+  const bundleIds =
+    extraBundleIds && extraBundleIds.length > 0
+      ? Array.from(new Set(extraBundleIds))
+      : [worldId];
   const out = new Map<string, LoadedStaticAssetMeta>();
-  for (let i = 0; i < assetIds.length; i++) {
-    out.set(assetIds[i], loaded[i]);
+  const pool = getSharedDecodePool();
+  const decoding = new Map<string, Promise<void>>();
+
+  await Promise.all(
+    bundleIds.map(async (bid) => {
+      const bundleUrl = `${_staticBasePath}/meta/world_${encodeURIComponent(bid)}.wmeta.gz`;
+      try {
+        const resp = await fetch(bundleUrl);
+        if (!resp.ok) return;
+        const gzBuf = await resp.arrayBuffer();
+        const totalWire = gzBuf.byteLength;
+        const rawBuf = await gunzipArrayBuffer(gzBuf);
+        const parsedMap = parseWmt1Bundle(rawBuf);
+
+        let sumVmtBytes = 0;
+        let matchCount = 0;
+        for (const id of assetIds) {
+          if (decoding.has(id)) continue;
+          const p = parsedMap.get(id);
+          if (p) {
+            sumVmtBytes += p.vmt3Buf.byteLength;
+            matchCount++;
+          }
+        }
+        for (const id of assetIds) {
+          if (decoding.has(id)) continue;
+          const p = parsedMap.get(id);
+          if (!p) continue;
+          const share =
+            sumVmtBytes > 0
+              ? Math.round((totalWire * p.vmt3Buf.byteLength) / sumVmtBytes)
+              : Math.round(totalWire / Math.max(1, matchCount));
+          const decode = async () => {
+            const meta = pool.available
+              ? await pool.decodeMetadata(id, p.vmt3Buf, share)
+              : parseVgmMetaPrefix(id, p.vmt3Buf, share);
+            await pool.registerVgsAsset(
+              id, p.vgsIndex.vgsFlags, p.vgsIndex.numCodebooks,
+              p.vgsIndex.codebookBlob, meta.header.aabbExtent
+            );
+            out.set(id, { meta, vgsIndex: p.vgsIndex });
+          };
+          // Invalid bundled records use the same per-asset fallback as missing records.
+          decoding.set(id, decode().catch(() => {}));
+        }
+      } catch {
+        // Ignore missing/unreadable bundle and fall back to per-asset fetches below.
+      }
+    })
+  );
+
+  await Promise.all(decoding.values());
+  const missing = assetIds.filter((id) => !out.has(id));
+  if (missing.length > 0) {
+    const extras = await Promise.all(missing.map((id) => fetchStaticAssetMeta(id)));
+    for (let i = 0; i < missing.length; i++) {
+      out.set(missing[i], extras[i]);
+    }
   }
-  return out;
+  return new Map(assetIds.map(id => [id, out.get(id)!]));
 }
 
 const WTX1_MAGIC = 0x31585457; // "WTX1" 1-request world PBR texture pack
@@ -171,22 +175,37 @@ export function parseWtx1Bundle(buf: ArrayBuffer): Map<string, Blob> {
  * (`<base>/tex/world_<worldId>.wtex`), eliminating 30-40 per-file WAN TTFB stalls!
  * Returns null cleanly if no pack exists so the caller falls back to individual URL fetches.
  */
-export async function fetchStaticWorldTextures(worldId: string): Promise<Map<string, Blob> | null> {
-  const url = `${_staticBasePath}/tex/world_${encodeURIComponent(worldId)}.wtex`;
-  try {
-    const resp = await fetch(url);
-    if (!resp.ok) return null;
-    const buf = await resp.arrayBuffer();
-    return parseWtx1Bundle(buf);
-  } catch {
-    return null;
-  }
+export async function fetchStaticWorldTextures(
+  worldId: string,
+  extraBundleIds?: string[]
+): Promise<Map<string, Blob> | null> {
+  const bundleIds =
+    extraBundleIds && extraBundleIds.length > 0
+      ? Array.from(new Set(extraBundleIds))
+      : [worldId];
+  const merged = new Map<string, Blob>();
+  await Promise.all(
+    bundleIds.map(async (bid) => {
+      const url = `${_staticBasePath}/tex/world_${encodeURIComponent(bid)}.wtex`;
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) return;
+        const buf = await resp.arrayBuffer();
+        const parsed = parseWtx1Bundle(buf);
+        for (const [k, v] of parsed) {
+          if (!merged.has(k)) merged.set(k, v);
+        }
+      } catch {
+        // Ignore missing bundle
+      }
+    })
+  );
+  return merged.size > 0 ? merged : null;
 }
 
 /**
- * Bounded compressed RAM cache (8 MB default) for opportunistically bridged 3D-Hilbert gap pages!
- * When a coalesced HTTP Range spans a tiny unrequested spatial neighbor page, we cache its ~4 KB
- * compressed VGS1 record here instead of discarding it, turning future camera pans into 0 ms hits.
+ * Bounded LRU of compressed VGS1 records. It stores bridged neighbors and, for
+ * single assets larger than their GPU pool, downloaded pages that may be evicted.
  */
 export class VgsGapPageCache {
   private entries = new Map<number, Uint8Array>();
@@ -268,7 +287,8 @@ export function planVgsRangesForAsset(
   maxGapBytes: number,
   maxSpanBytes: number,
   simDelayMs = 0,
-  simKbps = 0
+  simKbps = 0,
+  retainFetchedRange = false
 ): PlannedVgsRange[] {
   const plans: PlannedVgsRange[] = [];
   if (wantedPageIds.length === 0) return plans;
@@ -276,8 +296,7 @@ export function planVgsRangesForAsset(
   // 1. Separate instant local hits (inlined tiny asset OR opportunistic gap-page RAM cache) -> 0 HTTP requests!
   const localPids: number[] = [];
   const localSlices: Uint8Array[] = [];
-  let localBestRank = 0x7fffffff;
-  let localHasCoarse = false;
+  const localRanks: number[] = [];
 
   const netItems: Array<{ pid: number; phys: number; rank: number }> = [];
 
@@ -292,43 +311,53 @@ export function planVgsRangesForAsset(
       const len = vgsIndex.physBytes[phys];
       localPids.push(pid);
       localSlices.push(vgsIndex.inlineVgs.subarray(off, off + len));
-      if (rank < localBestRank) localBestRank = rank;
-      if (meta.pages[pid].lodLevel >= 3) localHasCoarse = true;
+      localRanks.push(rank);
       continue;
     }
 
-    const cachedRaw = gapCache?.take(pid);
+    const cachedRaw = gapCache?.get(pid);
     if (cachedRaw) {
       localPids.push(pid);
       localSlices.push(cachedRaw);
-      if (rank < localBestRank) localBestRank = rank;
-      if (meta.pages[pid].lodLevel >= 3) localHasCoarse = true;
+      localRanks.push(rank);
       continue;
     }
 
     netItems.push({ pid, phys, rank });
   }
 
-  if (localPids.length > 0) {
+  // A whole cached view can contain hundreds of pages. Bound each worker job
+  // by decoded size so the first pages reach the renderer while others decode.
+  for (let first = 0; first < localPids.length;) {
+    let end = first;
     let totalRaw = 0;
-    for (let i = 0; i < localSlices.length; i++) totalRaw += localSlices[i].byteLength;
+    let rawDecodedBytes = 0;
+    let localBestRank = Infinity;
+    let localHasCoarse = false;
+    do {
+      const pg = meta.pages[localPids[end]];
+      rawDecodedBytes += pg.decodedByteSize;
+      totalRaw += localSlices[end].byteLength;
+      localBestRank = Math.min(localBestRank, localRanks[end]);
+      localHasCoarse ||= pg.lodLevel >= 3;
+      end++;
+    } while (end < localPids.length && rawDecodedBytes < 128 * 1024);
+    const pageIds = localPids.slice(first, end);
     const preloadedBuf = new ArrayBuffer(totalRaw);
     const preU8 = new Uint8Array(preloadedBuf);
-    const wantPageIds = new Uint32Array(localPids.length);
-    const wantRelOffsets = new Uint32Array(localPids.length);
-    const wantDecodedBytes = new Uint32Array(localPids.length);
-    const wantClusterCounts = new Uint32Array(localPids.length);
+    const wantPageIds = new Uint32Array(pageIds.length);
+    const wantRelOffsets = new Uint32Array(pageIds.length);
+    const wantDecodedBytes = new Uint32Array(pageIds.length);
+    const wantClusterCounts = new Uint32Array(pageIds.length);
     let pos = 0;
-    let rawDecodedBytes = 0;
-    for (let i = 0; i < localPids.length; i++) {
-      const pid = localPids[i];
-      const sl = localSlices[i];
+    for (let i = 0; i < pageIds.length; i++) {
+      const pid = pageIds[i];
+      const sl = localSlices[first + i];
       const pg = meta.pages[pid];
       wantPageIds[i] = pid;
       wantRelOffsets[i] = pos;
       wantDecodedBytes[i] = pg.decodedByteSize;
       wantClusterCounts[i] = pg.clusterCount;
-      rawDecodedBytes += pg.decodedByteSize;
       preU8.set(sl, pos);
       pos += sl.byteLength;
     }
@@ -337,7 +366,7 @@ export function planVgsRangesForAsset(
       hasCoarse: localHasCoarse,
       rawDecodedBytes,
       wireSpanBytes: 0,
-      pageIds: localPids,
+      pageIds,
       spec: {
         assetId: meta.assetId,
         url: '',
@@ -350,6 +379,7 @@ export function planVgsRangesForAsset(
         preloadedBuf,
       },
     });
+    first = end;
   }
 
   if (netItems.length === 0) return plans;
@@ -407,7 +437,7 @@ export function planVgsRangesForAsset(
       wantClusterCounts[k] = pg.clusterCount;
       rawDecodedBytes += pg.decodedByteSize;
 
-      if (gapCache && k + 1 < wantCnt) {
+      if (gapCache && !retainFetchedRange && k + 1 < wantCnt) {
         const nextPhys = netItems[i + k + 1].phys;
         for (let gp = it.phys + 1; gp < nextPhys; gp++) {
           const gPid = physToPid[gp];
@@ -425,6 +455,7 @@ export function planVgsRangesForAsset(
       url,
       rangeStart: startOff,
       rangeEnd: endOff - 1,
+      retainFetchedRange,
       wantPageIds,
       wantRelOffsets,
       wantDecodedBytes,

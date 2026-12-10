@@ -32,6 +32,11 @@ interface ResidentEntry {
  *    ALL assets with neighbor coalescing for zero external fragmentation.
  *  - Shared frame reservation eliminates multi-asset double-booking and dropped pages.
  */
+export interface UnifiedPageTableBacking {
+  buffer: GPUBuffer;
+  wordOffset: number;
+}
+
 export class SharedGpuPageArena {
   readonly device: GPUDevice;
   readonly totalBlocks: number;
@@ -58,10 +63,14 @@ export class SharedGpuPageArena {
   private slices: SharedGpuPagePoolSlice[] = [];
   private mutationVersion = 1;
 
-  // Coalesced single-IPC staging buffer for multi-page installs (4 MB -> 1 writeBuffer/frame, zero-GC copy arrays!)
+  // Write pages into mapped transfer memory. Use queue writes while the GPU owns that memory.
   private readonly stagingCapacityBytes = 4 * 1024 * 1024;
-  private stagingGpuBuf: GPUBuffer;
-  private stagingCpuU8: Uint8Array;
+  private readonly mappedStaging: GPUBuffer;
+  private mappedView: Uint8Array | null;
+  private batchView: Uint8Array | null = null;
+  private fallbackStaging: GPUBuffer | null = null;
+  private fallbackView: Uint8Array | null = null;
+  private needsRemap = false;
   private stagingOffset = 0;
   private pendingCopySrc = new Int32Array(256);
   private pendingCopyDst = new Int32Array(256);
@@ -127,12 +136,13 @@ export class SharedGpuPageArena {
       size: this.budgetBytes + 16,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
-    this.stagingGpuBuf = device.createBuffer({
+    this.mappedStaging = device.createBuffer({
       label: 'vgm-shared-page-staging',
       size: this.stagingCapacityBytes,
-      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+      usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.MAP_WRITE,
+      mappedAtCreation: true,
     });
-    this.stagingCpuU8 = new Uint8Array(this.stagingCapacityBytes);
+    this.mappedView = new Uint8Array(this.mappedStaging.getMappedRange());
   }
 
   isInInstallBatch(): boolean {
@@ -146,6 +156,7 @@ export class SharedGpuPageArena {
   beginInstallBatch(currentFrame: number): void {
     this.observeFrame(currentFrame);
     this.inInstallBatch = true;
+    this.batchView = this.mappedView ?? (this.fallbackView ??= new Uint8Array(this.stagingCapacityBytes));
     this.batchBuilt = false;
     this.evictionsSinceBatchBuild = 0;
     this.stagingOffset = 0;
@@ -155,9 +166,10 @@ export class SharedGpuPageArena {
   stagePageUpload(dstByteOff: number, payload: Uint8Array, alignedBytes: number): void {
     if (this.inInstallBatch && this.stagingOffset + alignedBytes <= this.stagingCapacityBytes) {
       const srcOff = this.stagingOffset;
-      this.stagingCpuU8.set(payload, srcOff);
+      const staging = this.batchView!;
+      staging.set(payload, srcOff);
       for (let pad = payload.byteLength; pad < alignedBytes; pad++) {
-        this.stagingCpuU8[srcOff + pad] = 0;
+        staging[srcOff + pad] = 0;
       }
       const n = this.pendingCopyCount;
       if (n > 0) {
@@ -196,27 +208,48 @@ export class SharedGpuPageArena {
     this.batchBuilt = false;
     const n = this.pendingCopyCount;
     if (n > 0) {
-      this.device.queue.writeBuffer(
-        this.stagingGpuBuf,
-        0,
-        this.stagingCpuU8.buffer as ArrayBuffer,
-        0,
-        this.stagingOffset
-      );
+      let source: GPUBuffer;
+      if (this.batchView === this.mappedView) {
+        source = this.mappedStaging;
+        source.unmap();
+        this.mappedView = null;
+        this.needsRemap = true;
+      } else {
+        source = this.fallbackStaging ??= this.device.createBuffer({
+          label: 'vgm-busy-page-staging',
+          size: this.stagingCapacityBytes,
+          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(source, 0, this.batchView!.buffer as ArrayBuffer, 0, this.stagingOffset);
+      }
       const srcs = this.pendingCopySrc;
       const dsts = this.pendingCopyDst;
       const sizes = this.pendingCopySize;
       for (let i = 0; i < n; i++) {
-        encoder.copyBufferToBuffer(this.stagingGpuBuf, srcs[i], this.sharedPoolBuffer, dsts[i], sizes[i]);
+        encoder.copyBufferToBuffer(source, srcs[i], this.sharedPoolBuffer, dsts[i], sizes[i]);
       }
       this.pendingCopyCount = 0;
       this.stagingOffset = 0;
     }
+    this.batchView = null;
     return this.flushAllDirtyTables(uploadLoadFrames);
   }
 
-  createSlice(meta: VgmMetadata): SharedGpuPagePoolSlice {
-    const slice = new SharedGpuPagePoolSlice(this, meta);
+  /** Recycle the transfer buffer once the encoder that reads it has been submitted. */
+  recycleSubmittedUploads(): void {
+    if (!this.needsRemap) return;
+    this.needsRemap = false;
+    this.mappedStaging.mapAsync(GPUMapMode.WRITE).then(() => {
+      if (this.mappedStaging.mapState === 'mapped') {
+        this.mappedView = new Uint8Array(this.mappedStaging.getMappedRange());
+      }
+    }).catch(() => {
+      // Pool rebuilds and device loss invalidate pending maps. Queue writes remain available.
+    });
+  }
+
+  createSlice(meta: VgmMetadata, ptBacking?: UnifiedPageTableBacking): SharedGpuPagePoolSlice {
+    const slice = new SharedGpuPagePoolSlice(this, meta, ptBacking);
     this.slices.push(slice);
     return slice;
   }
@@ -1524,7 +1557,9 @@ export class SharedGpuPageArena {
     }
     this.slices.length = 0;
     this.sharedPoolBuffer.destroy();
-    this.stagingGpuBuf.destroy();
+    this.mappedStaging.destroy();
+    this.fallbackStaging?.destroy();
+    this.mappedView = null;
   }
 }
 
@@ -1547,6 +1582,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
 
   readonly pagePoolBuffer: GPUBuffer;
   readonly pageTableBuffer: GPUBuffer;
+  readonly pageTableWordOffset: number;
+  readonly pageTableByteSize: number;
+  private readonly ownsPageTableBuffer: boolean;
   readonly pageLoadFramesBuffer: GPUBuffer;
 
   readonly pageToEntry: Array<ResidentEntry | null>;
@@ -1588,7 +1626,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   private dirtyLoadMax = -1;
   private newlyInstalledPagesScratch: number[] = [];
 
-  constructor(arena: SharedGpuPageArena, meta: VgmMetadata) {
+  constructor(arena: SharedGpuPageArena, meta: VgmMetadata, ptBacking?: UnifiedPageTableBacking) {
     this.arena = arena;
     this.device = arena.device;
     this.meta = meta;
@@ -1638,18 +1676,31 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.pageReadyChildren = this.dag.pageReadyChildren;
     this.groupPageIds = this.dag.groupPageIds;
 
-    this.pageTableBuffer = this.device.createBuffer({
-      label: `vgm-shared-pt-${meta.assetId}`,
-      size: combinedTableWords * 4,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
+    this.pageTableByteSize = combinedTableWords * 4;
+    if (ptBacking) {
+      this.pageTableBuffer = ptBacking.buffer;
+      this.pageTableWordOffset = ptBacking.wordOffset;
+      this.ownsPageTableBuffer = false;
+    } else {
+      this.pageTableBuffer = this.device.createBuffer({
+        label: `vgm-shared-pt-${meta.assetId}`,
+        size: this.pageTableByteSize,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.pageTableWordOffset = 0;
+      this.ownsPageTableBuffer = true;
+    }
     this.pageLoadFramesBuffer = this.device.createBuffer({
       label: `vgm-shared-plf-${meta.assetId}`,
       size: Math.max(4, totalPages * 4),
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
+    this.device.queue.writeBuffer(
+      this.pageTableBuffer,
+      this.pageTableWordOffset * 4,
+      this.pageTableCombinedCpu.buffer as ArrayBuffer
+    );
 
     // Pin & install root page(s) immediately
     const rootBatch: Array<{ pageId: number; payload: Uint8Array; priority: number }> = [];
@@ -1730,6 +1781,14 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.markPageDirty(pid, PAGE_NOT_RESIDENT);
   }
 
+  observeFeedbackFrameOnly(feedbackFrame: number): void {
+    this.arena.observeFrame(feedbackFrame);
+    if (feedbackFrame > this.lastFeedbackGpuFrame) {
+      this.lastFeedbackGpuFrame = feedbackFrame;
+      this.arena.invalidateAdmissionCache();
+    }
+  }
+
   updateLastUsedFromGpu(gpuLastUsed: Uint32Array, feedbackFrame: number): void {
     this.arena.observeFrame(feedbackFrame);
     let changed = feedbackFrame > this.lastFeedbackGpuFrame;
@@ -1756,6 +1815,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   setProtectedStamp(stamp: Uint32Array | null, gen: number): void {
+    if (stamp === null && this.protectedStampArr === null && this.lastProtectedPages === undefined) {
+      return;
+    }
     this.protectedStampArr = stamp;
     this.protectedStampGen = gen;
     this.lastProtectedPages = undefined;
@@ -1892,7 +1954,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       this.totalInstalls++;
       this.markPageDirty(pid, entry.startBlock);
 
-      // Coalesced staging upload (1 writeBuffer/frame via arena.endInstallBatch!)
+      // Adjacent pages can share a GPU copy when the arena finishes the batch.
       const dstByteOff = entry.startBlock * SHARED_BLOCK_BYTES;
       const alignedBytes = (byteLen + 3) & ~3;
       this.arena.stagePageUpload(dstByteOff, item.payload, alignedBytes);
@@ -1921,7 +1983,7 @@ export class SharedGpuPagePoolSlice implements IPagePool {
       const countW = this.dirtyTableMaxWord - startW + 1;
       this.device.queue.writeBuffer(
         this.pageTableBuffer,
-        startW * 4,
+        (this.pageTableWordOffset + startW) * 4,
         this.pageTableCombinedCpu.buffer as ArrayBuffer,
         startW * 4,
         countW * 4
@@ -1981,7 +2043,11 @@ export class SharedGpuPagePoolSlice implements IPagePool {
     this.dirtyTableMaxWord = -1;
     this.dirtyLoadMin = 0x7fffffff;
     this.dirtyLoadMax = -1;
-    this.device.queue.writeBuffer(this.pageTableBuffer, 0, this.pageTableCombinedCpu.buffer as ArrayBuffer);
+    this.device.queue.writeBuffer(
+      this.pageTableBuffer,
+      this.pageTableWordOffset * 4,
+      this.pageTableCombinedCpu.buffer as ArrayBuffer
+    );
   }
 
   getStats() {
@@ -1997,7 +2063,9 @@ export class SharedGpuPagePoolSlice implements IPagePool {
   }
 
   destroySliceBuffers(): void {
-    this.pageTableBuffer.destroy();
+    if (this.ownsPageTableBuffer) {
+      this.pageTableBuffer.destroy();
+    }
     this.pageLoadFramesBuffer.destroy();
   }
 

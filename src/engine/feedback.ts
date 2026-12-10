@@ -20,6 +20,8 @@ interface ReadbackSlot {
   buffer: GPUBuffer;
   state: 'idle' | 'mapping';
   frameIndex: number;
+  activeGroups?: Uint8Array;
+  hasActiveMask?: boolean;
 }
 
 /**
@@ -196,13 +198,29 @@ export class GpuFeedbackRing {
 export interface CoalescedGroupLayout {
   totalPages: number;
   totalGroups: number;
+  /** Optional word offset inside a contiguous global feedback buffer (used with CoalescedBulkSource). */
+  reqWordOffset?: number;
+  /** Optional word offset inside a contiguous global feedback buffer (used with CoalescedBulkSource). */
+  useWordOffset?: number;
+}
+
+export interface CoalescedBulkSource {
+  ctrlBuffer: GPUBuffer;
+  ctrlSrcOffset: number;
+  ctrlBytes: number;
+  ctrlGroupStride: number;
+  statsInGroupOffset: number;
+  feedbackBuffer: GPUBuffer;
+  feedbackBytes: number;
 }
 
 export interface CoalescedGroupSource {
   statsBuffer: GPUBuffer;
   statsSrcOffset: number;
   groupRequestBuffer: GPUBuffer;
+  groupReqSrcOffset?: number;
   pageLastUsedBuffer: GPUBuffer;
+  pageUseSrcOffset?: number;
 }
 
 interface CoalescedGroupSlice {
@@ -216,37 +234,79 @@ interface CoalescedGroupSlice {
   totalBytes: number;
   cpuGroupRequests: Uint32Array;
   cpuPageLastUsed: Uint32Array;
+  reusableStats: GpuFrameStats;
+  reusableSnap: FeedbackSnapshot;
 }
 
 /**
  * Single-IPC triple-buffered GPU->CPU feedback ring coalescing ALL asset groups in a multi-asset world
  * into ONE MAP_READ buffer & ONE mapAsync/unmap roundtrip per frame (15x fewer Chromium WebGPU IPCs!).
+ * When constructed with a CoalescedBulkSource, encodes the entire multi-asset copy in 2 copyBufferToBuffer
+ * commands instead of 3*N and reuses pre-allocated snapshot objects with zero per-frame GC.
  */
 export class CoalescedFeedbackRing {
   private readonly slices: CoalescedGroupSlice[];
+  private readonly bulkSource: CoalescedBulkSource | null;
   private readonly totalSlotBytes: number;
   private readonly slots: ReadbackSlot[];
+  private readonly reusableSnaps: FeedbackSnapshot[];
   private nextSlotIdx = 0;
   private lastCopyFrame = -100;
   private epoch = 0;
   private latestSnapshots: Array<FeedbackSnapshot | null>;
   private destroyed = false;
 
-  constructor(device: GPUDevice, layouts: CoalescedGroupLayout[]) {
+  constructor(
+    device: GPUDevice,
+    layouts: CoalescedGroupLayout[],
+    bulkSource?: CoalescedBulkSource
+  ) {
     this.slices = [];
+    this.bulkSource = bulkSource ?? null;
     this.latestSnapshots = new Array<FeedbackSnapshot | null>(layouts.length).fill(null);
+    this.reusableSnaps = new Array<FeedbackSnapshot>(layouts.length);
 
     let off = 0;
     for (let i = 0; i < layouts.length; i++) {
       const totalPages = layouts[i].totalPages;
       const totalGroups = layouts[i].totalGroups;
-      const statsOffset = off;
-      const reqOffset = statsOffset + 32;
       const reqBytes = Math.max(4, totalGroups * 4);
-      const useOffset = reqOffset + reqBytes;
       const useBytes = Math.max(4, totalPages * 4);
       const totalBytes = 32 + reqBytes + useBytes;
-      off += totalBytes;
+
+      let statsOffset: number;
+      let reqOffset: number;
+      let useOffset: number;
+      if (bulkSource) {
+        statsOffset = i * bulkSource.ctrlGroupStride + bulkSource.statsInGroupOffset;
+        reqOffset = bulkSource.ctrlBytes + (layouts[i].reqWordOffset ?? 0) * 4;
+        useOffset = bulkSource.ctrlBytes + (layouts[i].useWordOffset ?? 0) * 4;
+      } else {
+        statsOffset = off;
+        reqOffset = statsOffset + 32;
+        useOffset = reqOffset + reqBytes;
+        off += totalBytes;
+      }
+
+      const cpuGroupRequests = new Uint32Array(totalGroups);
+      const cpuPageLastUsed = new Uint32Array(totalPages);
+      const reusableStats: GpuFrameStats = {
+        visibleClusters: 0,
+        visibleTriangles: 0,
+        frustumCulled: 0,
+        backfaceCulled: 0,
+        fallbackClusters: 0,
+        requestedPages: 0,
+        occludedCulled: 0,
+      };
+      const reusableSnap: FeedbackSnapshot = {
+        frameIndex: 0,
+        stats: reusableStats,
+        groupRequests: cpuGroupRequests,
+        pageLastUsed: cpuPageLastUsed,
+        bytesReadBack: totalBytes,
+      };
+      this.reusableSnaps[i] = reusableSnap;
 
       this.slices.push({
         totalPages,
@@ -257,12 +317,16 @@ export class CoalescedFeedbackRing {
         useOffset,
         useBytes,
         totalBytes,
-        cpuGroupRequests: new Uint32Array(totalGroups),
-        cpuPageLastUsed: new Uint32Array(totalPages),
+        cpuGroupRequests,
+        cpuPageLastUsed,
+        reusableStats,
+        reusableSnap,
       });
     }
 
-    this.totalSlotBytes = Math.max(32, off);
+    this.totalSlotBytes = bulkSource
+      ? Math.max(32, bulkSource.ctrlBytes + bulkSource.feedbackBytes)
+      : Math.max(32, off);
     this.slots = [0, 1, 2].map((i) => ({
       buffer: device.createBuffer({
         label: `vgm-coalesced-feedback-${i}`,
@@ -289,7 +353,8 @@ export class CoalescedFeedbackRing {
     encoder: GPUCommandEncoder,
     sources: CoalescedGroupSource[],
     frameIndex: number,
-    minIntervalFrames: number
+    minIntervalFrames: number,
+    activeGroups?: Uint8Array
   ): number {
     if (this.destroyed || this.slices.length === 0) return -1;
     if (frameIndex - this.lastCopyFrame < minIntervalFrames) return -1;
@@ -308,21 +373,39 @@ export class CoalescedFeedbackRing {
     this.nextSlotIdx = (slotIdx + 1) % this.slots.length;
     this.lastCopyFrame = frameIndex;
     slot.frameIndex = frameIndex;
+    if (activeGroups && activeGroups.length >= this.slices.length) {
+      if (!slot.activeGroups || slot.activeGroups.length !== this.slices.length) {
+        slot.activeGroups = new Uint8Array(this.slices.length);
+      }
+      slot.activeGroups.set(activeGroups.subarray(0, this.slices.length));
+      slot.hasActiveMask = true;
+    } else {
+      slot.hasActiveMask = false;
+    }
+
+    const bs = this.bulkSource;
+    if (bs) {
+      encoder.copyBufferToBuffer(bs.ctrlBuffer, bs.ctrlSrcOffset, slot.buffer, 0, bs.ctrlBytes);
+      if (bs.feedbackBytes > 0) {
+        encoder.copyBufferToBuffer(bs.feedbackBuffer, 0, slot.buffer, bs.ctrlBytes, bs.feedbackBytes);
+      }
+      return slotIdx;
+    }
 
     const n = Math.min(this.slices.length, sources.length);
     for (let i = 0; i < n; i++) {
       const sl = this.slices[i];
       const src = sources[i];
       encoder.copyBufferToBuffer(src.statsBuffer, src.statsSrcOffset, slot.buffer, sl.statsOffset, 32);
-      encoder.copyBufferToBuffer(src.groupRequestBuffer, 0, slot.buffer, sl.reqOffset, sl.reqBytes);
-      encoder.copyBufferToBuffer(src.pageLastUsedBuffer, 0, slot.buffer, sl.useOffset, sl.useBytes);
+      encoder.copyBufferToBuffer(src.groupRequestBuffer, src.groupReqSrcOffset ?? 0, slot.buffer, sl.reqOffset, sl.reqBytes);
+      encoder.copyBufferToBuffer(src.pageLastUsedBuffer, src.pageUseSrcOffset ?? 0, slot.buffer, sl.useOffset, sl.useBytes);
     }
     return slotIdx;
   }
 
   beginAsyncReadback(
     slotIdx: number,
-    onComplete?: (snaps: FeedbackSnapshot[]) => void
+    onComplete?: (snaps: FeedbackSnapshot[], activeGroups?: Uint8Array) => void
   ): void {
     if (slotIdx < 0 || this.destroyed) return;
     const slot = this.slots[slotIdx];
@@ -340,43 +423,46 @@ export class CoalescedFeedbackRing {
         const mapped = slot.buffer.getMappedRange();
         const u32 = new Uint32Array(mapped);
         const n = this.slices.length;
-        const snaps = new Array<FeedbackSnapshot>(n);
+        const snaps = this.reusableSnaps;
+        const frameIdx = slot.frameIndex;
+        const activeMask = slot.hasActiveMask ? slot.activeGroups : undefined;
 
         for (let i = 0; i < n; i++) {
           const sl = this.slices[i];
           const sOff = sl.statsOffset >>> 2;
-          const stats: GpuFrameStats = {
-            visibleClusters: u32[sOff + 0],
-            visibleTriangles: u32[sOff + 1],
-            frustumCulled: u32[sOff + 2],
-            backfaceCulled: u32[sOff + 3],
-            fallbackClusters: u32[sOff + 4],
-            requestedPages: u32[sOff + 5],
-            occludedCulled: u32[sOff + 6],
-          };
+          const stats = sl.reusableStats;
+          stats.visibleClusters = u32[sOff + 0];
+          stats.visibleTriangles = u32[sOff + 1];
+          stats.frustumCulled = u32[sOff + 2];
+          stats.backfaceCulled = u32[sOff + 3];
+          stats.fallbackClusters = u32[sOff + 4];
+          stats.requestedPages = u32[sOff + 5];
+          stats.occludedCulled = u32[sOff + 6];
 
-          const reqStart = sl.reqOffset >>> 2;
-          const useStart = sl.useOffset >>> 2;
           if (stats.requestedPages > 0) {
+            const reqStart = sl.reqOffset >>> 2;
             sl.cpuGroupRequests.set(u32.subarray(reqStart, reqStart + sl.totalGroups));
           }
-          sl.cpuPageLastUsed.set(u32.subarray(useStart, useStart + sl.totalPages));
+          if (
+            !activeMask ||
+            activeMask[i] !== 0 ||
+            stats.visibleClusters > 0 ||
+            stats.fallbackClusters > 0 ||
+            stats.requestedPages > 0
+          ) {
+            const useStart = sl.useOffset >>> 2;
+            sl.cpuPageLastUsed.set(u32.subarray(useStart, useStart + sl.totalPages));
+          }
 
-          const snap: FeedbackSnapshot = {
-            frameIndex: slot.frameIndex,
-            stats,
-            groupRequests: sl.cpuGroupRequests,
-            pageLastUsed: sl.cpuPageLastUsed,
-            bytesReadBack: sl.totalBytes,
-          };
+          const snap = sl.reusableSnap;
+          snap.frameIndex = frameIdx;
           this.latestSnapshots[i] = snap;
-          snaps[i] = snap;
         }
 
         slot.buffer.unmap();
         slot.state = 'idle';
 
-        if (onComplete) onComplete(snaps);
+        if (onComplete) onComplete(snaps, activeMask);
       })
       .catch(() => {
         slot.state = 'idle';

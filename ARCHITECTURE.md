@@ -12,6 +12,7 @@ This document specifies the complete end-to-end architecture of `webgpu-virtual-
 - **Public Library Entry Point (`src/engine/index.ts`):** Exports `VirtualMeshRenderer`, `VirtualMeshSceneRenderer`, `SharedGpuPageArena`, `GpuPagePool`, `StreamingManager`, `MultiAssetStreamCoordinator`, `CoalescedFeedbackRing`, `HdrPostProcessor`, `OrbitCamera`, `parseVgmMetaPrefix`, `decodeVmz8SinglePage`, `setStaticBasePath`, `getStaticBasePath`, and all public scene/hook TypeScript interfaces (`VirtualMeshSceneDefinition`, `VirtualMeshShaderHooks`).
 - **Compile-Time Pluggable Shader Hooks (`VirtualMeshShaderHooks`):** `virtual_mesh_scene.wgsl` and `volumetric_light.wgsl` delegate material tinting, direct/ambient lighting, procedural/textured floor shading, sky dome rendering, and atmospheric scattering density to compile-time WGSL hooks (`default_scene_hooks.wgsl` by default, or scene-provided hooks such as `src/world/shaders/{canyon,fjord,cloister,archipelago,amberwood}_hooks.wgsl`). Because hooks are stitched at shader module compile time, there is **zero runtime biome branching** on the GPU.
 - **Pluggable Scene Registration (`renderer.registerSceneFactory()` / `loadScene()`):** Games and engines register their own `VirtualMeshSceneDefinition` factories without modifying any file inside `src/engine/`.
+- The demo starts device acquisition, metadata decoding, and texture decoding together. `prepareSceneSource(scene)` starts the CPU-side work for a world and `renderer.loadScene(source)` consumes it. Load completion includes compilation of the active render and compute pipelines.
 
 ---
 
@@ -153,6 +154,7 @@ Non-resident clusters on the ideal target cut (`!isReady && !wantsFiner`) emit d
 - **`VGS1` / `VMS1` Static Byte-Range Geometry Streams (`<asset>.vgs`):**
   - Reorders all non-root pages along a **3D-Hilbert curve per LOD band** and groups every ~4 spatially adjacent pages into an independently decodable **`VMS1` slice** compressed with per-stream 11-bit 4-way `rANS4` + 8-bit 6-context Order-1 Edgebreaker `rANS` (`src/engine/vgs-codec.ts`).
   - Fetches via HTTP `Range: bytes=start-end` with deterministic `?r=start-end` URL keys (bypassing Chromium's per-URL sparse cache lock for full 20–24× HTTP/2 parallelism) and client-side RTT-adaptive gap coalescing (`VgsGapPageCache` caches bridged neighbor pages in RAM so future panning hits memory in `0 ms` with zero wasted bytes).
+- Single assets that exceed their GPU pool retain compressed VGS1 records in the existing 16 MiB CPU cache. On a revisit, the streamer splits cached records across decode workers in batches of up to roughly 128 KiB of decoded geometry.
 - **`WMT1` World Metadata Pack (`world_<id>.wmeta.gz`):**
   - Bundles every asset's `VMT3` group-deduplicated metadata (`uf16`/8-bit cull spheres), pinned root pages, and `VGS1` slice directory into a single gzip-compressed static request per world (`1.38–2.45 MB`).
 - **`WTX1` World AVIF 4:4:4 Texture Pack (`world_<id>.wtex`):**
@@ -165,7 +167,8 @@ Non-resident clusters on the ideal target cut (`!isReady && !wantsFiner`) emit d
 
 - **Strict Universal Limits:** Every compute and render bind group stays strictly within WebGPU 1.0 Core limits (`<= 8` storage buffers, `<= 4` storage textures, `firstInstance = 0` everywhere — encoding the 4 draw buckets cleanly in core `firstVertex = 0 / 512 / 1024 / 1536`).
 - **4 KB Cross-Asset `SharedGpuPageArena` (`src/engine/shared-pool.ts`):**
-  - Dual-ended block allocator (16 KB aligned low-end, >16 KB high-end downward) with adjacent-copy coalescing into a single 4 MB `stagingGpuBuf`.
+  - The allocator places 16 KB pages at the low end and larger pages at the high end. Adjacent uploads share a copy command. Decoded pages go directly into a 4 MiB mapped transfer buffer. If it is still in use, a separate 4 MiB buffer accepts queue writes.
+  - Direct scene-renderer callers can call `beginFeedbackReadbacks(slotIdx, frameIndex)` after submitting each frame, including when `slotIdx` is −1, to recycle mapped transfer memory. `VirtualMeshRenderer` does this automatically.
   - O(1) exact-4-block contiguous span admission cache built **once per frame** across all slices (via two-phase feedback in `VirtualMeshSceneRenderer.beginFeedbackReadbacks`).
   - Zero-GC lazy-sorted size-class LRU eviction + opportunistic `priority=0` stale-only installs (`pageLoadFrame=0, pageLastUsedFrame=0`) that never evict active pages and eliminate tight-pool drops (`0` drops / `1.00×` waste).
 - **Single-Pass Topological DAG Demand (`src/engine/streaming-manager.ts`):**
