@@ -563,7 +563,8 @@ export class VirtualMeshSceneRenderer {
   // Stored in an Int32Array so group indices >= 16 (bit 30+) stay unboxed in V8.
   private mainCullRuns = new Int32Array(MAX_VIS_ASSET_GROUPS * 128);
   private mainCullRunCount = 0;
-  private feedbackActiveGroups = new Uint8Array(0);
+  // GPU page-use timestamps accumulate even on frames without a readback slot.
+  private groupsSinceFeedbackCopy = new Uint8Array(0);
   private lookCullWorkU32 = new Uint32Array(MAX_LOOK_CULL_WGS);
   private shadCullWorkU32 = new Uint32Array(MAX_SHAD_CULL_WGS);
   private mainFallbackGroupsScratch: SceneAssetGroup[] = [];
@@ -1483,20 +1484,31 @@ export class VirtualMeshSceneRenderer {
     this.startLookaheadPipelineCompile = () => {
       if (lookaheadStarted || this.destroyed) return;
       lookaheadStarted = true;
+      const descriptor: GPUComputePipelineDescriptor = {
+        label: 'vgm-scene-cull-lookahead-all',
+        layout: cullAllLayout,
+        compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
+      };
       void device
-        .createComputePipelineAsync({
-          label: 'vgm-scene-cull-lookahead-all',
-          layout: cullAllLayout,
-          compute: { module: cullAllMod, entryPoint: 'cull_lookahead_all' },
+        .createComputePipelineAsync(descriptor)
+        .catch((error: unknown) => {
+          if (this.destroyed || !this.hasLookahead) {
+            lookaheadStarted = false;
+            return null;
+          }
+          if (error instanceof GPUPipelineError && error.reason === 'validation') throw error;
+          // A stationary target may never call the setter again. Retry a
+          // transient failure once without blocking normal rendering.
+          return device.createComputePipelineAsync(descriptor);
         })
         .then((pipeline) => {
-          if (!this.destroyed) {
+          if (pipeline && !this.destroyed) {
             this.cullLookaheadAllPipeline = pipeline;
             if (this.hasLookahead) this.lookaheadDirty = true;
           }
         })
-        .catch(() => {
-          lookaheadStarted = false;
+        .catch((error: unknown) => {
+          if (!this.destroyed) console.warn('Streaming lookahead pipeline unavailable', error);
         });
     };
     if (this.hasLookahead) {
@@ -2586,7 +2598,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
       this.mainCullRuns = new Int32Array(maxMainRuns);
     }
     this.mainCullRunCount = 0;
-    this.feedbackActiveGroups = new Uint8Array(loadedGroups.length);
+    this.groupsSinceFeedbackCopy = new Uint8Array(loadedGroups.length);
     this.feedbackRing = new CoalescedFeedbackRing(
       this.device,
       loadedGroups.map((g) => ({
@@ -5124,10 +5136,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
 
       // Pack exact front-to-back per-instance workgroup list for single-dispatch cull_scene_all
       // (zero empty 2D rectangular waves, zero inter-asset GPU barriers, O(1) L0-cached lookup!)
-      const activeMask = this.feedbackActiveGroups;
-      if (willReadFeedback) {
-        activeMask.fill(0);
-      }
+      const activeMask = this.groupsSinceFeedbackCopy;
       const mainWork = this.mainCullWorkU32;
       const runs = this.mainCullRuns;
       const prevRunCount = this.mainCullRunCount;
@@ -5139,7 +5148,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
         const mvc = mainVisCounts[gi];
         const mwg = mainMaxWgX[gi];
         if (mvc === 0 || mwg === 0) continue;
-        if (willReadFeedback) activeMask[gi] = 1;
+        activeMask[gi] = 1;
         if (!g.mainUseCompact) {
           mainFallbackGroups.push(g);
           continue;
@@ -5204,7 +5213,7 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           const lvc = lookVisCounts[gi];
           const lwg = lookMaxWgX[gi];
           if (lvc === 0 || lwg === 0) continue;
-          if (willReadFeedback) activeMask[gi] = 1;
+          activeMask[gi] = 1;
           const g = this.groups[gi];
           if (!g.lookaheadUseCompact) {
             lookFallbackGroups.push(g);
@@ -5743,10 +5752,11 @@ fn pack_nor_arm(@builtin(global_invocation_id) gid: vec3<u32>) {
           this.feedbackSources,
           this.frameIndex,
           fbInterval,
-          this.feedbackActiveGroups
+          this.groupsSinceFeedbackCopy
         )
       : -1;
     if (pendingFeedbackSlot >= 0) {
+      this.groupsSinceFeedbackCopy.fill(0);
       this.lookaheadDirty = false;
     }
 

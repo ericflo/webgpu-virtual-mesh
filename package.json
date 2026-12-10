@@ -24,6 +24,7 @@
     "bench": "node bench/run-bench.mjs",
     "bench:stream": "node bench/run-stream-bench.mjs",
     "bench:perf": "node bench/run-perf-bench.mjs",
+    "check:scene-feedback": "node bench/check-scene-feedback.mjs",
     "capture:worlds": "node bench/capture-worlds.mjs",
     "check:trademarks": "! grep -rniIE '[n]anite|[u]nreal [e]ngine|\\b[u]e5\\b' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=dist --exclude-dir=dist-static --exclude-dir=.cache --exclude-dir=assets ."
   },
